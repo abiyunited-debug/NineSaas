@@ -1,0 +1,352 @@
+-- HRV1 — Ethiopian HR, Leave, Attendance & Payroll Schema
+-- Clean AUTO_INCREMENT=1 across all tables & SaaS-ready for inventorysaasV9
+SET FOREIGN_KEY_CHECKS = 0;
+
+CREATE TABLE IF NOT EXISTS `roles` (
+  `roleId` INT NOT NULL AUTO_INCREMENT,
+  `role` VARCHAR(60) NOT NULL,
+  `permissions` LONGTEXT DEFAULT NULL,
+  PRIMARY KEY (`roleId`),
+  UNIQUE KEY `uk_role_name` (`role`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `users` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `firstName` VARCHAR(100) NOT NULL,
+  `lastName` VARCHAR(100) NOT NULL,
+  `username` VARCHAR(60) NOT NULL,
+  `password` VARCHAR(255) NOT NULL,
+  `roleId` INT DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_username` (`username`),
+  KEY `idx_user_role` (`roleId`),
+  CONSTRAINT `fk_hr_users_role` FOREIGN KEY (`roleId`) REFERENCES `roles` (`roleId`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `settings` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `companyName` VARCHAR(200) DEFAULT 'Nine HR',
+  `address` VARCHAR(255) DEFAULT 'Addis Ababa, Ethiopia',
+  `tin` VARCHAR(60) DEFAULT '',
+  `phone` VARCHAR(60) DEFAULT '',
+  `email` VARCHAR(150) DEFAULT '',
+  `workingDaysPerMonth` DECIMAL(6,2) DEFAULT 26.00,
+  `workingHoursPerDay` DECIMAL(6,2) DEFAULT 8.00,
+  `lateGraceMinutes` INT DEFAULT 15,
+  `lunchLateGraceMinutes` INT DEFAULT 10,
+  `earlyArrivalOffsetMinutes` INT DEFAULT 10,
+  `earlyLeaveOffsetMinutes` INT DEFAULT 5,
+  `overtimeMinOffsetMinutes` INT DEFAULT 15,
+  `halfDayThresholdPercent` INT DEFAULT 58,
+  `importTimeOffsetMinutes` INT DEFAULT 0,
+  `duplicatePunchMinutes` INT DEFAULT 10,
+  `attendancePunchMode` ENUM('2_punch','4_punch') NOT NULL DEFAULT '4_punch',
+  `flexTimeOffsetEnabled` TINYINT(1) DEFAULT 0,
+  `lateDeductionMode` VARCHAR(30) DEFAULT 'none',
+  `lateDaysForDeduction` INT DEFAULT 3,
+  `lateDeductionDayValue` DECIMAL(4,2) DEFAULT 0.50,
+  `probationDays` INT DEFAULT 60,
+  `otNormalRate` DECIMAL(5,2) DEFAULT 1.50,
+  `otNightRate` DECIMAL(5,2) DEFAULT 1.75,
+  `otRestDayRate` DECIMAL(5,2) DEFAULT 2.00,
+  `otHolidayRate` DECIMAL(5,2) DEFAULT 2.50,
+  `employeePensionRate` DECIMAL(5,2) DEFAULT 7.00,
+  `employerPensionRate` DECIMAL(5,2) DEFAULT 11.00,
+  `pensionBase` VARCHAR(30) DEFAULT 'basic',
+  `transportTaxFreeCap` DECIMAL(12,2) DEFAULT 600.00,
+  `taxBracketPreset` VARCHAR(40) DEFAULT 'ethiopia_2025',
+  `taxBracketsJson` LONGTEXT DEFAULT NULL,
+  `deviceSyncToken` VARCHAR(120) DEFAULT NULL,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `departments` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(120) NOT NULL,
+  `code` VARCHAR(30) DEFAULT NULL,
+  `description` VARCHAR(255) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_dept_name` (`name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `positions` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `title` VARCHAR(120) NOT NULL,
+  `departmentId` INT DEFAULT NULL,
+  `description` VARCHAR(255) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_pos_dept` (`departmentId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `shifts` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(120) NOT NULL,
+  `startTime` VARCHAR(10) NOT NULL DEFAULT '08:30',
+  `endTime` VARCHAR(10) NOT NULL DEFAULT '17:30',
+  `trackLunch` TINYINT(1) NOT NULL DEFAULT 1,
+  `lunchOutTime` VARCHAR(10) DEFAULT '12:30',
+  `lunchInTime` VARCHAR(10) DEFAULT '13:30',
+  `breakMinutes` INT NOT NULL DEFAULT 60,
+  `graceMinutes` INT NOT NULL DEFAULT 15,
+  `workingDays` VARCHAR(50) NOT NULL DEFAULT '1,2,3,4,5,6',
+  `saturdayHalfDay` TINYINT(1) NOT NULL DEFAULT 1,
+  `saturdayEndTime` VARCHAR(10) DEFAULT '12:30',
+  `isNightShift` TINYINT(1) NOT NULL DEFAULT 0,
+  `isOvernight` TINYINT(1) NOT NULL DEFAULT 0,
+  `description` VARCHAR(255) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_shift_name` (`name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `public_holidays` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(150) NOT NULL,
+  `nameAm` VARCHAR(150) DEFAULT NULL,
+  `holidayDate` DATE NOT NULL,
+  `isRecurring` TINYINT(1) DEFAULT 0,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_holiday_date_name` (`holidayDate`, `name`),
+  KEY `idx_holiday_date` (`holidayDate`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `employees` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `employeeCode` VARCHAR(40) NOT NULL,
+  `deviceUserId` VARCHAR(50) DEFAULT NULL,
+  `firstName` VARCHAR(100) NOT NULL,
+  `middleName` VARCHAR(100) DEFAULT NULL,
+  `lastName` VARCHAR(100) NOT NULL,
+  `fullNameAm` VARCHAR(200) DEFAULT NULL,
+  `gender` ENUM('Male','Female') DEFAULT 'Male',
+  `dateOfBirth` DATE DEFAULT NULL,
+  `phone` VARCHAR(50) DEFAULT NULL,
+  `email` VARCHAR(150) DEFAULT NULL,
+  `address` VARCHAR(255) DEFAULT NULL,
+  `nationalId` VARCHAR(80) DEFAULT NULL,
+  `tinNumber` VARCHAR(50) DEFAULT NULL,
+  `pensionNumber` VARCHAR(60) DEFAULT NULL,
+  `pensionExempt` TINYINT(1) NOT NULL DEFAULT 0,
+  `bankName` VARCHAR(120) DEFAULT NULL,
+  `bankAccountNo` VARCHAR(80) DEFAULT NULL,
+  `emergencyContactName` VARCHAR(120) DEFAULT NULL,
+  `emergencyContactPhone` VARCHAR(50) DEFAULT NULL,
+  `departmentId` INT DEFAULT NULL,
+  `positionId` INT DEFAULT NULL,
+  `shiftId` INT DEFAULT NULL,
+  `employmentType` ENUM('Permanent','Contract','Probation','Temporary') DEFAULT 'Permanent',
+  `hireDate` DATE NOT NULL,
+  `probationEndDate` DATE DEFAULT NULL,
+  `contractEndDate` DATE DEFAULT NULL,
+  `basicSalary` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `transportAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `housingAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `positionAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `otherTaxableAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `otherNonTaxableAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `costSharingPercent` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+  `status` ENUM('Active','On Leave','Suspended','Terminated') DEFAULT 'Active',
+  `notes` TEXT DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_emp_code` (`employeeCode`),
+  KEY `idx_emp_device` (`deviceUserId`),
+  KEY `idx_emp_dept` (`departmentId`),
+  KEY `idx_emp_shift` (`shiftId`),
+  KEY `idx_emp_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `leave_types` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `code` VARCHAR(40) NOT NULL,
+  `name` VARCHAR(120) NOT NULL,
+  `nameAm` VARCHAR(120) DEFAULT NULL,
+  `defaultDays` INT NOT NULL DEFAULT 0,
+  `accrualPerTwoYears` INT NOT NULL DEFAULT 0,
+  `maxCarryOverYears` INT NOT NULL DEFAULT 0,
+  `payPercent` DECIMAL(5,2) NOT NULL DEFAULT 100.00,
+  `sickFullPayDays` INT NOT NULL DEFAULT 0,
+  `sickHalfPayDays` INT NOT NULL DEFAULT 0,
+  `sickUnpaidDays` INT NOT NULL DEFAULT 0,
+  `countsWorkingDaysOnly` TINYINT(1) NOT NULL DEFAULT 1,
+  `requiresMedicalCert` TINYINT(1) NOT NULL DEFAULT 0,
+  `genderRestriction` ENUM('All','Male','Female') DEFAULT 'All',
+  `lawReference` VARCHAR(150) DEFAULT NULL,
+  `description` VARCHAR(255) DEFAULT NULL,
+  `isActive` TINYINT(1) NOT NULL DEFAULT 1,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_leave_code` (`code`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `leave_requests` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `employeeId` INT NOT NULL,
+  `leaveTypeId` INT NOT NULL,
+  `fiscalYear` INT NOT NULL,
+  `startDate` DATE NOT NULL,
+  `endDate` DATE NOT NULL,
+  `calendarDays` INT NOT NULL DEFAULT 1,
+  `workingDays` DECIMAL(6,2) NOT NULL DEFAULT 1.00,
+  `paidDays100` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `paidDays50` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `unpaidDays` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `reason` TEXT DEFAULT NULL,
+  `documentRef` VARCHAR(150) DEFAULT NULL,
+  `status` ENUM('Pending','Approved','Rejected','Cancelled') DEFAULT 'Pending',
+  `approvedBy` VARCHAR(100) DEFAULT NULL,
+  `approvedAt` DATETIME DEFAULT NULL,
+  `rejectionReason` VARCHAR(255) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_lr_emp` (`employeeId`),
+  KEY `idx_lr_dates` (`startDate`, `endDate`),
+  KEY `idx_lr_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `attendance_imports` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `fileName` VARCHAR(255) NOT NULL,
+  `sourceType` VARCHAR(50) DEFAULT 'Excel Import',
+  `dateFrom` DATE DEFAULT NULL,
+  `dateTo` DATE DEFAULT NULL,
+  `totalRows` INT NOT NULL DEFAULT 0,
+  `importedRows` INT NOT NULL DEFAULT 0,
+  `skippedRows` INT NOT NULL DEFAULT 0,
+  `importedBy` VARCHAR(100) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `attendance_logs` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `employeeId` INT NOT NULL,
+  `attendanceDate` DATE NOT NULL,
+  `checkIn` VARCHAR(10) DEFAULT NULL,
+  `lunchOut` VARCHAR(10) DEFAULT NULL,
+  `lunchIn` VARCHAR(10) DEFAULT NULL,
+  `checkOut` VARCHAR(10) DEFAULT NULL,
+  `workHours` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `lateMinutes` INT NOT NULL DEFAULT 0,
+  `earlyLeaveMinutes` INT NOT NULL DEFAULT 0,
+  `overtimeNormalHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `overtimeNightHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `overtimeRestHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `overtimeHolidayHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `status` VARCHAR(30) DEFAULT 'Present',
+  `punctualityStatus` VARCHAR(30) DEFAULT NULL,
+  `source` VARCHAR(50) DEFAULT 'Excel Import',
+  `importBatchId` INT DEFAULT NULL,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_emp_att_date` (`employeeId`, `attendanceDate`),
+  KEY `idx_att_date` (`attendanceDate`),
+  KEY `idx_att_batch` (`importBatchId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `payroll_runs` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `payrollCode` VARCHAR(40) NOT NULL,
+  `payrollMonth` VARCHAR(7) NOT NULL,
+  `periodStart` DATE NOT NULL,
+  `periodEnd` DATE NOT NULL,
+  `status` ENUM('Draft','Finalized','Paid') DEFAULT 'Draft',
+  `employeeCount` INT NOT NULL DEFAULT 0,
+  `totalGross` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+  `totalTax` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+  `totalEmployeePension` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+  `totalEmployerPension` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+  `totalDeductions` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+  `totalNetPay` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+  `createdBy` VARCHAR(100) DEFAULT NULL,
+  `finalizedAt` DATETIME DEFAULT NULL,
+  `notes` TEXT DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_payroll_month` (`payrollMonth`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `payroll_items` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `payrollRunId` INT NOT NULL,
+  `employeeId` INT NOT NULL,
+  `basicSalary` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `transportAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `housingAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `positionAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `otherTaxableAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `otherNonTaxableAllowance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `overtimeNormalHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `overtimeNightHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `overtimeRestHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `overtimeHolidayHrs` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `overtimePay` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `bonus` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `absentDays` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `unpaidLeaveDays` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `halfPayLeaveDays` DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+  `absenceDeduction` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `grossSalary` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `taxableIncome` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `incomeTax` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `employeePension` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `employerPension` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `costSharing` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `loanDeduction` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `penaltyDeduction` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `otherDeduction` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `totalDeductions` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `netPay` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_run_emp` (`payrollRunId`, `employeeId`),
+  KEY `idx_pi_run` (`payrollRunId`),
+  KEY `idx_pi_emp` (`employeeId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `biometric_devices` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `deviceName` VARCHAR(120) NOT NULL,
+  `ipAddress` VARCHAR(60) NOT NULL,
+  `port` INT NOT NULL DEFAULT 4370,
+  `model` VARCHAR(80) DEFAULT 'ZKTeco U350',
+  `serialNumber` VARCHAR(80) DEFAULT NULL,
+  `lastHeartbeatAt` DATETIME DEFAULT NULL,
+  `lastSyncAt` DATETIME DEFAULT NULL,
+  `lastStatus` VARCHAR(30) DEFAULT 'Pending',
+  `lastSyncCount` INT DEFAULT 0,
+  `lastError` VARCHAR(255) DEFAULT NULL,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_device_ip_port` (`ipAddress`, `port`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `biometric_commands` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `commandType` ENUM('ADD_USER','DELETE_USER') NOT NULL,
+  `employeeId` INT DEFAULT NULL,
+  `deviceUserId` VARCHAR(32) NOT NULL,
+  `employeeName` VARCHAR(100) DEFAULT NULL,
+  `userRole` INT NOT NULL DEFAULT 0,
+  `cardNo` VARCHAR(32) DEFAULT NULL,
+  `pinPassword` VARCHAR(16) DEFAULT NULL,
+  `targetDeviceIp` VARCHAR(64) NOT NULL DEFAULT 'ALL',
+  `status` ENUM('Pending','Processing','Completed','Failed') NOT NULL DEFAULT 'Pending',
+  `resultMessage` TEXT DEFAULT NULL,
+  `createdBy` INT DEFAULT NULL,
+  `createdAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `executedAt` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_bc_status` (`status`),
+  KEY `idx_bc_emp` (`employeeId`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+SET FOREIGN_KEY_CHECKS = 1;
