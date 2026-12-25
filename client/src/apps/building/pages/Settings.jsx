@@ -15,8 +15,7 @@ const ALL_SETTINGS_TABS = [
     { id: 'ContractTemplate', label: 'Lease Contract Template', key: 'Lease Contract Template', icon: <FileText size={15} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> },
     { id: 'PaymentMethods', label: 'Payment Methods', key: 'Payment Methods', icon: <CreditCard size={15} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> },
     { id: 'Modular', label: 'Modular Backup', key: 'Modular Backup', icon: <Database size={15} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> },
-    { id: 'Telegram', label: 'Telegram & Phone SMS', key: 'Telegram Integration', icon: <Send size={15} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> },
-    { id: 'Licensing', label: 'System Subscription', key: 'System Subscription', icon: <ShieldCheck size={15} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> }
+    { id: 'Telegram', label: 'Telegram & Phone SMS', key: 'Telegram Integration', icon: <Send size={15} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> }
 ];
 
 const EMPTY_CONTRACT_TEMPLATE = {

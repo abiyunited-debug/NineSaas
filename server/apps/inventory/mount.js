@@ -8,7 +8,6 @@ const express = require('express');
 function createInventoryRouter() {
     const router = express.Router();
 
-    router.use('/license', require('./routes/licenseRoutes'));
     router.use('/auth', require('./routes/authRoutes'));
     router.use('/users', require('./routes/userRoutes'));
     router.use('/inventory', require('./routes/inventoryRoutes'));

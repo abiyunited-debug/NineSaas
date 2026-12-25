@@ -15,7 +15,8 @@ const SuperAdmin = lazy(() => import('./pages/SuperAdmin'));
 const logoutUser = () => {
   localStorage.removeItem('token');
   localStorage.removeItem('user');
-  window.location.href = '/login';
+  const base = window.location.pathname.startsWith('/nineapp') ? '/nineapp' : '';
+  window.location.href = `${base}/login`;
 };
 
 axios.interceptors.request.use(config => {

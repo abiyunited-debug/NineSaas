@@ -86,4 +86,15 @@ function clearRolePermissionCache(roleId = null) {
     }
 }
 
-module.exports = { requirePermission, getRolePermissions, clearRolePermissionCache };
+function requireAdmin(req, res, next) {
+    if (!req.user) {
+        return res.status(401).json({ message: 'Authentication required' });
+    }
+    const role = String(req.user.role || '').trim().toLowerCase();
+    if (role === 'admin' || req.user.isSuperAdmin === true) {
+        return next();
+    }
+    return res.status(403).json({ message: 'Permission denied: administrator privileges required.' });
+}
+
+module.exports = { requirePermission, requireAdmin, getRolePermissions, clearRolePermissionCache };

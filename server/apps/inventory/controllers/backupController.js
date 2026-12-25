@@ -209,13 +209,33 @@ exports.importDatabase = async (req, res) => {
         }
 
         // --- NORMAL RESTORE MODE ---
+        // Build strict schema allowlist for current tenant DB to prevent SQL injection / cross-DB access
+        const [schemaTables] = await connection.query(
+            'SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()'
+        );
+        const allowedTables = new Set(schemaTables.map(r => r.table_name || r.TABLE_NAME));
+        const SAFE_IDENT = /^[a-zA-Z0-9_]+$/;
+
         const tableNames = Object.keys(data);
         for (const tableName of tableNames) {
+            if (!SAFE_IDENT.test(tableName) || !allowedTables.has(tableName)) {
+                throw new Error(`Invalid or disallowed table name in backup: ${tableName}`);
+            }
+
             const rows = data[tableName];
             await connection.query(`DELETE FROM \`${tableName}\``);
             
             if (Array.isArray(rows) && rows.length > 0) {
-                const columns = Object.keys(rows[0]);
+                const [schemaCols] = await connection.query(
+                    'SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?',
+                    [tableName]
+                );
+                const allowedCols = new Set(schemaCols.map(c => c.column_name || c.COLUMN_NAME));
+                const columns = Object.keys(rows[0]).filter(c => SAFE_IDENT.test(c) && allowedCols.has(c));
+                if (columns.length === 0) {
+                    throw new Error(`No valid columns found for table: ${tableName}`);
+                }
+
                 const colNamesStr = columns.map(c => `\`${c}\``).join(', ');
                 const placeholders = rows.map(() => `(${columns.map(() => '?').join(', ')})`).join(', ');
                 const values = rows.reduce((acc, row) => {

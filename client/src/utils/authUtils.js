@@ -67,8 +67,7 @@ export const MODULE_TABS = {
         { id: 'PaymentMethods', label: 'Payment Methods' },
         { id: 'Modular', label: 'Modular' },
         { id: 'Telegram', label: 'Telegram' },
-        { id: 'Backup', label: 'Backup' },
-        { id: 'Licensing', label: 'Licensing' }
+        { id: 'Backup', label: 'Backup' }
     ]
 };
 

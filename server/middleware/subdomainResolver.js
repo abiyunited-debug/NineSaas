@@ -20,9 +20,9 @@ function detectAppFromRequest(req, tenant) {
  * - Both production (company.yourdomain.com) and local development (company.localhost:5000)
  */
 function extractSubdomain(req) {
-    // 0. Body override (e.g. from login form)
-    if (req.body && (req.body.workspace || req.body.subdomain || req.body.tenant)) {
-        return String(req.body.workspace || req.body.subdomain || req.body.tenant).trim().toLowerCase();
+    // 0. Body override (strictly workspace/subdomain; never req.body.tenant which collides with BMG renter payloads)
+    if (req.body && (req.body.workspace || req.body.subdomain)) {
+        return String(req.body.workspace || req.body.subdomain).trim().toLowerCase();
     }
 
     // 1. Query parameter override (e.g. ?workspace=acme or ?tenant=acme)
@@ -48,7 +48,6 @@ function extractSubdomain(req) {
         try {
             const token = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : rawAuth.trim();
             const jwt = require('jsonwebtoken');
-            const jwtSecret = process.env.JWT_SECRET || 'inventorysaas_super_secret_jwt_key_v9';
             const decoded = jwt.decode(token);
             if (decoded && decoded.subdomain) {
                 return decoded.subdomain.trim().toLowerCase();
@@ -113,7 +112,7 @@ async function subdomainResolver(req, res, next) {
 
         if (!tenant) {
             const [rows] = await masterPool.query(
-                'SELECT id, company_name, subdomain, db_name, status, plan, app_type, owner_name, owner_email FROM tenants WHERE subdomain = ?',
+                'SELECT id, company_name, subdomain, db_name, status, license_expires_at, license_note, plan, app_type, owner_name, owner_email FROM tenants WHERE subdomain = ?',
                 [subdomain]
             );
 
@@ -165,8 +164,36 @@ async function subdomainResolver(req, res, next) {
             });
         }
 
+        // SuperAdmin-managed subscription expiration check
+        if (tenant.license_expires_at) {
+            const expTime = new Date(tenant.license_expires_at).getTime();
+            if (!Number.isNaN(expTime) && expTime < Date.now()) {
+                return res.status(403).json({
+                    error: `Subscription for '${tenant.company_name}' expired on ${new Date(expTime).toLocaleDateString()}. Please contact your administrator to renew.`,
+                    code: 'TENANT_EXPIRED',
+                    company_name: tenant.company_name,
+                    expires_at: tenant.license_expires_at,
+                    subdomain
+                });
+            }
+        }
+
         // Resolve the exact per-app database for this request (/inv -> inventory DB, /bmg -> building DB, /hr -> hr DB)
         const activeApp = detectAppFromRequest(req, tenant);
+        if (
+            Array.isArray(tenant.enabled_apps) &&
+            tenant.enabled_apps.length > 0 &&
+            (req.path.startsWith('/inv/') || req.path.startsWith('/bmg/') || req.path.startsWith('/hr/')) &&
+            !tenant.enabled_apps.includes(activeApp)
+        ) {
+            return res.status(403).json({
+                error: `The '${activeApp}' module is disabled for '${tenant.company_name}'. Please contact your administrator.`,
+                code: 'APP_DISABLED',
+                company_name: tenant.company_name,
+                app: activeApp,
+                subdomain
+            });
+        }
         const targetDbName = (tenant.apps && tenant.apps[activeApp]) || tenant.db_name;
         const tenantPool = await getTenantPool(targetDbName);
 

@@ -414,6 +414,21 @@ const SuperAdmin = () => {
     }
   };
 
+  const [licenseDrafts, setLicenseDrafts] = useState({});
+
+  const handleUpdateTenantLicense = async (tenant, payload) => {
+    setActionLoading(p => ({ ...p, [tenant.id]: true }));
+    try {
+      const res = await axios.patch(`${API_URL}/saas/admin/tenants/${tenant.id}/license`, payload, authHeaders());
+      setNotification({ type: 'success', message: res.data.message });
+      await fetchTenants();
+    } catch (err) {
+      setNotification({ type: 'error', message: err.response?.data?.error || err.message });
+    } finally {
+      setActionLoading(p => ({ ...p, [tenant.id]: false }));
+    }
+  };
+
   const handleSuspend = async (tenant) => {
     const actionName = tenant.status === 'active' ? 'suspend' : 'reactivate';
     if (!window.confirm(`Are you sure you want to ${actionName} '${tenant.company_name}'?`)) return;
@@ -2338,6 +2353,125 @@ const SuperAdmin = () => {
                   </div>
                 )}
 
+                {can('tenants', 'edit') && selectedTenant.status !== 'pending' && (() => {
+                  const draft = licenseDrafts[selectedTenant.id] || {
+                    date: selectedTenant.license_expires_at ? new Date(selectedTenant.license_expires_at).toISOString().slice(0, 10) : '',
+                    note: selectedTenant.license_note || ''
+                  };
+                  const isExpired = Boolean(
+                    selectedTenant.license_expires_at && new Date(selectedTenant.license_expires_at).getTime() < Date.now()
+                  );
+                  const applyPreset = (days) => {
+                    const expIso = days === null
+                      ? null
+                      : new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+                    handleUpdateTenantLicense(selectedTenant, {
+                      status: 'active',
+                      license_expires_at: expIso,
+                      license_note: draft.note
+                    });
+                  };
+                  return (
+                    <div
+                      style={{
+                        marginTop: 14,
+                        marginBottom: 14,
+                        padding: '14px 16px',
+                        borderRadius: '12px',
+                        border: `1px solid ${isExpired ? '#fecaca' : 'var(--border-color)'}`,
+                        background: isExpired ? '#fef2f2' : 'var(--bg-body)'
+                      }}
+                    >
+                      <div className="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                        <div style={{ fontWeight: 800, fontSize: '13px', color: 'var(--text-main)' }}>
+                          Subscription &amp; License Control (SuperAdmin)
+                        </div>
+                        <span
+                          className="badge"
+                          style={{
+                            fontWeight: 700,
+                            padding: '5px 10px',
+                            background: selectedTenant.status !== 'active'
+                              ? '#fee2e2'
+                              : isExpired
+                                ? '#fef3c7'
+                                : '#dcfce7',
+                            color: selectedTenant.status !== 'active'
+                              ? '#b91c1c'
+                              : isExpired
+                                ? '#b45309'
+                                : '#15803d'
+                          }}
+                        >
+                          {selectedTenant.status !== 'active'
+                            ? 'Disabled / Suspended'
+                            : isExpired
+                              ? `Expired (${new Date(selectedTenant.license_expires_at).toLocaleDateString()})`
+                              : selectedTenant.license_expires_at
+                                ? `Active until ${new Date(selectedTenant.license_expires_at).toLocaleDateString()}`
+                                : 'Active (Unlimited)'}
+                        </span>
+                      </div>
+
+                      <div className="d-flex flex-wrap gap-2 mb-3">
+                        <button type="button" disabled={busy} className="btn-modern btn-secondary" style={{ fontSize: 12, padding: '6px 10px' }} onClick={() => applyPreset(null)}>
+                          Set Unlimited
+                        </button>
+                        <button type="button" disabled={busy} className="btn-modern btn-secondary" style={{ fontSize: 12, padding: '6px 10px' }} onClick={() => applyPreset(30)}>
+                          +30 Days
+                        </button>
+                        <button type="button" disabled={busy} className="btn-modern btn-secondary" style={{ fontSize: 12, padding: '6px 10px' }} onClick={() => applyPreset(180)}>
+                          +6 Months
+                        </button>
+                        <button type="button" disabled={busy} className="btn-modern btn-secondary" style={{ fontSize: 12, padding: '6px 10px' }} onClick={() => applyPreset(365)}>
+                          +1 Year
+                        </button>
+                      </div>
+
+                      <div className="d-flex flex-wrap align-items-end gap-2">
+                        <div style={{ flex: '1 1 160px' }}>
+                          <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>
+                            Custom Expiry Date (blank = Unlimited)
+                          </label>
+                          <input
+                            type="date"
+                            className="modern-input"
+                            value={draft.date}
+                            onChange={(e) => setLicenseDrafts(p => ({ ...p, [selectedTenant.id]: { ...draft, date: e.target.value } }))}
+                            style={{ width: '100%', padding: '7px 10px', fontSize: 12.5 }}
+                          />
+                        </div>
+                        <div style={{ flex: '2 1 200px' }}>
+                          <label style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>
+                            Admin Note (optional)
+                          </label>
+                          <input
+                            type="text"
+                            className="modern-input"
+                            placeholder="e.g. Paid annual plan"
+                            value={draft.note}
+                            onChange={(e) => setLicenseDrafts(p => ({ ...p, [selectedTenant.id]: { ...draft, note: e.target.value } }))}
+                            style={{ width: '100%', padding: '7px 10px', fontSize: 12.5 }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className="btn-modern btn-primary"
+                          style={{ fontSize: 12.5, padding: '8px 14px' }}
+                          onClick={() => handleUpdateTenantLicense(selectedTenant, {
+                            status: selectedTenant.status === 'active' ? 'active' : 'active',
+                            license_expires_at: draft.date ? `${draft.date}T23:59:59.000Z` : null,
+                            license_note: draft.note
+                          })}
+                        >
+                          Save &amp; Activate
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="form-actions" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
                   <div>
                     {can('tenants', 'delete') && (
@@ -2377,7 +2511,7 @@ const SuperAdmin = () => {
                           onClick={() => handleSuspend(selectedTenant)}
                         >
                           {busy ? <Loader2 size={14} className="spin" /> : <Power size={14} />}
-                          {selectedTenant.status === 'active' ? 'Suspend Workspace' : 'Reactivate Workspace'}
+                          {selectedTenant.status === 'active' ? 'Disable Workspace' : 'Activate Workspace'}
                         </button>
                       )
                     )}

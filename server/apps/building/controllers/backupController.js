@@ -77,12 +77,30 @@ exports.importDatabase = async (req, res) => {
         await connection.beginTransaction();
         await connection.query('SET FOREIGN_KEY_CHECKS = 0');
 
+        const [schemaTables] = await connection.query(
+            'SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()'
+        );
+        const allowedTables = new Set(schemaTables.map(r => r.table_name || r.TABLE_NAME));
+        const SAFE_IDENT = /^[a-zA-Z0-9_]+$/;
+
         for (const [tableName, rows] of Object.entries(data)) {
+            if (!SAFE_IDENT.test(tableName) || !allowedTables.has(tableName)) {
+                throw new Error(`Invalid or disallowed table name in backup: ${tableName}`);
+            }
             if (!Array.isArray(rows) || rows.length === 0) continue;
 
             await connection.query(`DELETE FROM \`${tableName}\``);
 
-            const columns = Object.keys(rows[0]);
+            const [schemaCols] = await connection.query(
+                'SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?',
+                [tableName]
+            );
+            const allowedCols = new Set(schemaCols.map(c => c.column_name || c.COLUMN_NAME));
+            const columns = Object.keys(rows[0]).filter(c => SAFE_IDENT.test(c) && allowedCols.has(c));
+            if (columns.length === 0) {
+                throw new Error(`No valid columns found for table: ${tableName}`);
+            }
+
             const placeholders = columns.map(() => '?').join(', ');
             const sql = `INSERT INTO \`${tableName}\` (${columns.map(c => `\`${c}\``).join(', ')}) VALUES (${placeholders})`;
 

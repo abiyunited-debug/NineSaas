@@ -11,16 +11,12 @@ const app = express();
 const corsOptions = {
     origin: '*',
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token', 'x-access-token', 'x-authorization', 'x-sync-token']
+    allowedHeaders: [
+        'Origin', 'X-Requested-With', 'Content-Type', 'Accept',
+        'Authorization', 'x-auth-token', 'x-access-token', 'x-authorization',
+        'x-sync-token', 'x-tenant-subdomain', 'x-workspace', 'x-app-type'
+    ]
 };
-
-app.use((req, res, next) => {
-    res.header('Access-Control-Allow-Origin', '*');
-    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, x-auth-token, x-access-token, x-authorization, x-sync-token');
-    if (req.method === 'OPTIONS') return res.sendStatus(204);
-    next();
-});
 
 app.disable('x-powered-by');
 app.use(cors(corsOptions));
@@ -64,17 +60,14 @@ initMasterDatabase().catch(err => console.warn('[NINESAAS STARTUP] Master DB not
 // 1. Public SaaS Platform Routes (Registration, Subdomain Check, SuperAdmin)
 app.use('/api/saas', require('./routes/saasRoutes'));
 
-// 2. Multi-Tenant Subdomain Resolver + License + JWT Auth
+// 2. Multi-Tenant Subdomain Resolver (enforces SuperAdmin activation/expiry) + JWT Auth
 const { subdomainResolver } = require('./middleware/subdomainResolver');
-const { licenseMiddleware } = require('./middleware/licenseMiddleware');
 const authMiddleware = require('./middleware/authMiddleware');
 app.use('/api', subdomainResolver);
-app.use('/api', licenseMiddleware);
 app.use('/api', authMiddleware);
 
-// 3. Core Shared Tenant Routes (Unified Login & License)
+// 3. Core Shared Tenant Routes (Unified Login & App Switcher)
 app.use('/api/auth', require('./routes/authRoutes'));
-app.use('/api/license', require('./routes/licenseRoutes'));
 
 // 4. Auto-Mount ALL Registered NineSaaS Plugin Apps (/api/inv, /api/bmg, /api/hr, ...)
 const { getPluginAppsToMount, requireAppType } = require('./apps/registry');

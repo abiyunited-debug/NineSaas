@@ -47,8 +47,8 @@ exports.getMe = async (req, res) => {
         const rawAuth = req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-access-token'];
         if (!rawAuth) return res.status(401).json({ message: 'No token provided' });
         const token = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : rawAuth.trim();
-        const jwtSecret = process.env.JWT_SECRET || 'inventory_v8_super_secret_jwt_key_2026';
-        const decoded = jwt.verify(token, jwtSecret);
+        const { getJwtSecret } = require('../../../utils/sessionAuth');
+        const decoded = jwt.verify(token, getJwtSecret());
 
         const [users] = await db.query(
             'SELECT u.*, r.role, r.permissions FROM users u LEFT JOIN roles r ON u.roleId = r.roleId WHERE u.id = ?',

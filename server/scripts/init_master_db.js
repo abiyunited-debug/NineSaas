@@ -160,6 +160,22 @@ async function initMasterDatabase() {
         `);
         console.log(`[INIT MASTER DB] Table 'super_admin_settings' ready.`);
 
+        // Auto-migrate existing tenants table to add license_expires_at & license_note if missing
+        try {
+            const [expCol] = await masterPool.query(`SHOW COLUMNS FROM \`tenants\` LIKE 'license_expires_at'`);
+            if (expCol.length === 0) {
+                await masterPool.query(`ALTER TABLE \`tenants\` ADD COLUMN \`license_expires_at\` DATETIME NULL DEFAULT NULL AFTER \`status\``);
+                console.log(`[INIT MASTER DB] Auto-added 'license_expires_at' column to 'tenants'.`);
+            }
+            const [noteCol] = await masterPool.query(`SHOW COLUMNS FROM \`tenants\` LIKE 'license_note'`);
+            if (noteCol.length === 0) {
+                await masterPool.query(`ALTER TABLE \`tenants\` ADD COLUMN \`license_note\` VARCHAR(255) NULL DEFAULT NULL AFTER \`license_expires_at\``);
+                console.log(`[INIT MASTER DB] Auto-added 'license_note' column to 'tenants'.`);
+            }
+        } catch (tMigErr) {
+            console.warn('[INIT MASTER DB] tenants license migration notice:', tMigErr.message);
+        }
+
         // 5. Create 'license' table in master DB
         await masterPool.query(`
             CREATE TABLE IF NOT EXISTS \`license\` (
@@ -171,16 +187,26 @@ async function initMasterDatabase() {
 
         // 5. Seed default superadmin if not exists
         const defaultUser = process.env.SUPERADMIN_USERNAME || 'superadmin';
-        const defaultPass = process.env.SUPERADMIN_PASSWORD || 'admin123';
+        const envPass = (process.env.SUPERADMIN_PASSWORD || '').trim();
 
         const [existing] = await masterPool.query('SELECT id FROM super_admins WHERE username = ?', [defaultUser]);
         if (existing.length === 0) {
-            const hash = await bcrypt.hash(defaultPass, 10);
-            await masterPool.query(`
-                INSERT INTO super_admins (username, password_hash, name, email, role, role_id, status) 
-                VALUES (?, ?, 'Super Administrator', 'admin@ninesaas.com', 'superadmin', ?, 'active');
-            `, [defaultUser, hash, superAdminRoleId]);
-            console.log(`[INIT MASTER DB] Seeded default super admin: username='${defaultUser}'`);
+            if (!envPass && process.env.NODE_ENV === 'production') {
+                console.error('[INIT MASTER DB] SUPERADMIN_PASSWORD is not set in production. Skipping default superadmin seed.');
+            } else {
+                const crypto = require('crypto');
+                const seedPass = envPass || crypto.randomBytes(12).toString('base64url');
+                const hash = await bcrypt.hash(seedPass, 10);
+                await masterPool.query(`
+                    INSERT INTO super_admins (username, password_hash, name, email, role, role_id, status) 
+                    VALUES (?, ?, 'Super Administrator', 'admin@ninesaas.com', 'superadmin', ?, 'active');
+                `, [defaultUser, hash, superAdminRoleId]);
+                if (!envPass) {
+                    console.warn(`[INIT MASTER DB] Seeded dev super admin '${defaultUser}' with generated password: ${seedPass}`);
+                } else {
+                    console.log(`[INIT MASTER DB] Seeded default super admin: username='${defaultUser}'`);
+                }
+            }
         } else {
             console.log(`[INIT MASTER DB] Super admin '${defaultUser}' already exists.`);
         }

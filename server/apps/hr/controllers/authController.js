@@ -3,8 +3,6 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { signAppToken } = require('../../../utils/sessionAuth');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'enin_hrv1_super_secret_jwt_key_2026';
-
 exports.login = async (req, res) => {
     try {
         const { username, password } = req.body;

@@ -1,8 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const backupController = require('../controllers/backupController');
+const { requireAdmin } = require('../../../middleware/permissionMiddleware');
 
-router.get('/export', backupController.exportDatabase);
-router.post('/import', backupController.importDatabase);
+router.get('/export', requireAdmin, backupController.exportDatabase);
+router.post('/import', requireAdmin, backupController.importDatabase);
 
 module.exports = router;

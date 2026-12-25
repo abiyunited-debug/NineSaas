@@ -12,8 +12,7 @@ const ALL_SETTINGS_TABS = [
     { id: 'PaymentMethods', label: 'Payment Methods', key: 'Payment Methods', icon: <CreditCard size={14} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> },
     { id: 'Modular', label: 'Modular Backup', key: 'Modular Backup' },
     { id: 'Telegram', label: 'Telegram Integration', key: 'Telegram Integration' },
-    { id: 'Backup', label: 'Period Close', key: 'Period Close' },
-    { id: 'Licensing', label: 'System Subscription', key: 'System Subscription' }
+    { id: 'Backup', label: 'Period Close', key: 'Period Close' }
 ];
 
 const Settings = ({ user: propUser }) => {

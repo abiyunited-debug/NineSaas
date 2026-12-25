@@ -3,19 +3,40 @@ const db = require('../config/db');
 const { getPluginAppsToMount } = require('../apps/registry');
 const { getJwtSecret, getLocalDayKey, getLiveUserAuthState } = require('../utils/sessionAuth');
 
-const PUBLIC_SEGMENTS = ['/auth', '/license', '/telegram', '/saas', '/health', '/attendance/bridge/ping', '/attendance/bridge/sync', '/attendance/bridge/sync-users', '/attendance/bridge/download', '/attendance/bridge/commands/pending'];
+const PUBLIC_EXACT_OR_PREFIX = [
+    '/auth/login',
+    '/auth/logout',
+    '/saas',
+    '/health',
+    '/attendance/bridge/ping',
+    '/attendance/bridge/sync',
+    '/attendance/bridge/sync-users',
+    '/attendance/bridge/download',
+    '/attendance/bridge/commands/pending'
+];
 
 function matchesPublicBridgeResult(p) {
     return /^\/attendance\/bridge\/commands\/\d+\/result\/?$/.test(p);
 }
 
-function isPublicApiPath(reqPath) {
-    if (PUBLIC_SEGMENTS.some(seg => reqPath.startsWith(seg)) || matchesPublicBridgeResult(reqPath)) return true;
-    // Also bypass public endpoints for any registered plugin app (e.g. /bmg/auth, /bmg/license, /bmg/telegram, /bmg/health)
+function isPublicSubPath(subPath, method) {
+    const clean = (subPath || '').replace(/\/+$/, '') || '/';
+    if (PUBLIC_EXACT_OR_PREFIX.some(seg => clean === seg || clean.startsWith(seg + '/'))) {
+        return true;
+    }
+    if (matchesPublicBridgeResult(clean)) return true;
+    // Allow unauthenticated POST /telegram/webhook (Telegram bot delivery only)
+    if (method === 'POST' && clean === '/telegram/webhook') return true;
+    return false;
+}
+
+function isPublicApiPath(reqPath, method) {
+    if (isPublicSubPath(reqPath, method)) return true;
+    // Also check registered plugin app prefixes (e.g. /inv/auth/login, /bmg/telegram/webhook)
     for (const appDef of getPluginAppsToMount()) {
         if (reqPath.startsWith(appDef.apiPrefix + '/')) {
             const subPath = reqPath.slice(appDef.apiPrefix.length);
-            if (PUBLIC_SEGMENTS.some(seg => subPath.startsWith(seg)) || matchesPublicBridgeResult(subPath)) {
+            if (isPublicSubPath(subPath, method)) {
                 return true;
             }
         }
@@ -26,15 +47,10 @@ function isPublicApiPath(reqPath) {
 module.exports = async (req, res, next) => {
     const path = req.path;
 
-    // Bypass auth for login, register, license, telegram bot webhooks, health, and saas portal
-    if (isPublicApiPath(path)) {
+    // Bypass auth strictly for login/logout, GET /license/status, POST /telegram/webhook, health, bridge, and saas portal
+    if (isPublicApiPath(path, req.method)) {
         return next();
     }
-
-    // Log all incoming headers for debugging
-    const allHeaders = Object.keys(req.headers).join(', ');
-    const authVal = req.headers['authorization'] || 'MISSING';
-    console.log(`[AUTH] ${req.method} ${path} | Headers: ${allHeaders} | Auth: ${authVal.substring(0, 60)}`);
 
     // Extract token from every possible source
     const rawAuth = req.headers['authorization'] ||
@@ -64,7 +80,19 @@ module.exports = async (req, res, next) => {
         const jwtSecret = getJwtSecret();
         const decoded = jwt.verify(token, jwtSecret);
 
-        // 1. Daily midnight cutoff check: force fresh sign-in on each new calendar day
+        // 1. Strict tenant binding: prevent cross-tenant token replay via x-tenant-subdomain/query/body
+        if (req.tenant && !decoded.isSuperAdmin) {
+            const tokenSub = String(decoded.subdomain || '').trim().toLowerCase();
+            const reqSub = String(req.tenant.subdomain || '').trim().toLowerCase();
+            if (!tokenSub || tokenSub !== reqSub) {
+                return res.status(403).json({
+                    code: 'TENANT_MISMATCH',
+                    message: 'Access denied: session token does not belong to this workspace.'
+                });
+            }
+        }
+
+        // 2. Daily midnight cutoff check: force fresh sign-in on each new calendar day
         if (decoded.loginDay && decoded.loginDay !== getLocalDayKey()) {
             return res.status(401).json({
                 code: 'SESSION_EXPIRED',
@@ -72,11 +100,11 @@ module.exports = async (req, res, next) => {
             });
         }
 
-        // 2. Live role / permissions / password / account verification for tenant app users
-        if (decoded.id && !decoded.isSuperAdmin) {
+        // 3. Live role / permissions / password / account verification for tenant app users (fail closed)
+        if (decoded.id && !decoded.isSuperAdmin && req.tenant) {
             try {
                 const appKey = req.activeApp || decoded.appType || 'inventory';
-                const tenantKey = `${req.tenant?.subdomain || decoded.subdomain || 'default'}:${appKey}`;
+                const tenantKey = `${req.tenant.subdomain}:${appKey}`;
                 const live = await getLiveUserAuthState(db, tenantKey, decoded.id);
                 if (!live.exists) {
                     return res.status(401).json({
@@ -98,15 +126,15 @@ module.exports = async (req, res, next) => {
                     });
                 }
             } catch (dbErr) {
-                // Only skip live check if this route has no tenant DB context (e.g., master-only endpoint)
-                if (req.tenant) {
-                    console.error(`[AUTH] Live session check warning on ${path}:`, dbErr.message);
-                }
+                console.error(`[AUTH] Live session verification failed on ${path}:`, dbErr.message);
+                return res.status(503).json({
+                    code: 'AUTH_CHECK_UNAVAILABLE',
+                    message: 'Unable to verify your session right now. Please try again.'
+                });
             }
         }
 
         req.user = decoded;
-        console.log(`[AUTH] OK - user: ${decoded.username} on ${path}`);
         next();
     } catch (err) {
         console.error(`[AUTH] JWT error on ${path}:`, err.message);

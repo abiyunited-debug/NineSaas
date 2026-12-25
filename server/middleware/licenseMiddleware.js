@@ -1,29 +1,14 @@
-const fs = require('fs');
-const path = require('path');
 const db = require('../config/db');
 const { decryptAndVerifyLicense, getSystemSignature } = require('../helpers/licenseHelper');
 
-const CACHE_FILE = path.join(__dirname, '../.license_cache.json');
-const DEFAULT_FALLBACK_KEY = 'eyJwYXlsb2FkIjp7ImNsaWVudE5hbWUiOiJFbmluIEludmVudG9yeSBWOCIsImV4cGlyYXRpb25EYXRlIjoiMjAyOC0xMi0zMSIsInN5c3RlbVNpZ25hdHVyZSI6IkFOWSJ9LCJzaWduYXR1cmUiOiJhYis5QmJZbkRpYUFnNWJPRkE1UVZCdHdYbS9GRHo2a1RrdjdCYktsMFJ3bzNIeUdxRDFQWi9FRHdWbURPYnVQVEx5TVFBZXVMZmdjR0prV21URDNKajExeFNnVTUwYjhrcWR5VTFabTM5OTBLOTFmc2NVOVFHdFRWb0dqeEhCZG5GQS9mcFhoMTdGRG91bFBrM1BrS3BkaFVWN2M3bmJsRTMxTENQSlppUmkvOUZ3MHU1WU55ZkpNZTlsQnhRT01vaFR0bTh5Z1V2UXBPOGpPUUhCeWkraVZPbWZVMlZsa051YjdDTkRVOFVNRDZ6ckV1ZmRXMUtzUnBMZS9aV256QzhTU0h5eUpXVUMzQVdhSVRjTXY4NkZKU3gxSEUxY29LNUlHOXpqWkQ4WGhyeG1wa0xXUlhRYXlRbWtHTVQrQkJPSlAzQkd3NVV0eE0waVdJNGloVUE9PSJ9';
-
-let cachedLicense = null;
-let lastChecked = 0;
+// Per-tenant license status cache: key = `${subdomain}:${appType}` -> { status, checkedAt }
+const tenantLicenseCache = new Map();
 const CACHE_DURATION = 10 * 60 * 1000; // 10 minutes
 
-function readDiskLicenseKey() {
-    try {
-        if (fs.existsSync(CACHE_FILE)) {
-            const data = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
-            if (data && data.licenseKey) return data.licenseKey;
-        }
-    } catch (_) {}
-    return DEFAULT_FALLBACK_KEY;
-}
-
-function writeDiskLicenseKey(licenseKey) {
-    try {
-        fs.writeFileSync(CACHE_FILE, JSON.stringify({ licenseKey, updatedAt: new Date().toISOString() }), 'utf8');
-    } catch (_) {}
+function getTenantLicenseCacheKey(req) {
+    const sub = req?.tenant?.subdomain || req?.subdomain || 'default';
+    const app = req?.activeApp || req?.tenant?.app_type || 'inventory';
+    return `${String(sub).toLowerCase()}:${String(app).toLowerCase()}`;
 }
 
 function verifyKeyObject(licenseKey) {
@@ -55,60 +40,80 @@ function verifyKeyObject(licenseKey) {
     };
 }
 
-async function checkLicenseStatus() {
+async function checkLicenseStatus(req = null) {
+    const cacheKey = getTenantLicenseCacheKey(req);
     const now = Date.now();
-    if (cachedLicense && (now - lastChecked < CACHE_DURATION)) {
-        return cachedLicense;
+    const cached = tenantLicenseCache.get(cacheKey);
+    if (cached && (now - cached.checkedAt < CACHE_DURATION)) {
+        return cached.status;
     }
 
     try {
         const [[licRow]] = await db.query('SELECT licenseKey FROM license ORDER BY id DESC LIMIT 1');
         if (licRow && licRow.licenseKey) {
-            writeDiskLicenseKey(licRow.licenseKey);
-            cachedLicense = verifyKeyObject(licRow.licenseKey);
-            lastChecked = now;
-            return cachedLicense;
+            const status = verifyKeyObject(licRow.licenseKey);
+            tenantLicenseCache.set(cacheKey, { status, checkedAt: now });
+            return status;
         }
+        const missing = {
+            valid: false,
+            reason: 'No active license key configured for this workspace',
+            systemSignature: getSystemSignature()
+        };
+        tenantLicenseCache.set(cacheKey, { status: missing, checkedAt: now });
+        return missing;
     } catch (e) {
-        console.warn('[LICENSE] Using cached/fallback license due to DB contention:', e.message);
+        console.warn(`[LICENSE] DB check failed for ${cacheKey}:`, e.message);
+        if (cached && cached.status) {
+            return cached.status;
+        }
+        return {
+            valid: false,
+            reason: 'Unable to verify workspace license',
+            systemSignature: getSystemSignature()
+        };
     }
-
-    // Fallback to disk/default license key so max_user_connections never locks out the app
-    const fallbackKey = readDiskLicenseKey();
-    cachedLicense = verifyKeyObject(fallbackKey);
-    lastChecked = now;
-    return cachedLicense;
 }
 
-function clearLicenseCache(newKey = null) {
-    if (newKey) {
-        writeDiskLicenseKey(newKey);
-        cachedLicense = verifyKeyObject(newKey);
-        lastChecked = Date.now();
-    } else {
-        cachedLicense = null;
-        lastChecked = 0;
+function clearLicenseCache(newKey = null, req = null) {
+    if (req) {
+        const cacheKey = getTenantLicenseCacheKey(req);
+        if (newKey) {
+            tenantLicenseCache.set(cacheKey, { status: verifyKeyObject(newKey), checkedAt: Date.now() });
+        } else {
+            tenantLicenseCache.delete(cacheKey);
+        }
+        return;
     }
+    tenantLicenseCache.clear();
 }
 
 async function licenseMiddleware(req, res, next) {
-    const reqPath = req.path;
+    const reqPath = (req.path || '').replace(/\/+$/, '') || '/';
 
     if (
-        reqPath.startsWith('/license') ||
-        reqPath.startsWith('/auth/login') ||
-        reqPath.startsWith('/auth/logout') ||
+        reqPath === '/license/status' ||
+        reqPath.endsWith('/license/status') ||
+        reqPath === '/license/activate' ||
+        reqPath.endsWith('/license/activate') ||
+        reqPath === '/auth/login' ||
+        reqPath.endsWith('/auth/login') ||
+        reqPath === '/auth/logout' ||
+        reqPath.endsWith('/auth/logout') ||
+        (req.method === 'POST' && (reqPath === '/telegram/webhook' || reqPath.endsWith('/telegram/webhook'))) ||
         reqPath.startsWith('/saas') ||
         reqPath.startsWith('/health') ||
-        reqPath.includes('/license') ||
-        reqPath.includes('/auth/login') ||
-        req.isPortal ||
-        req.isSuperAdmin
+        req.isPortal
     ) {
         return next();
     }
 
-    const status = await checkLicenseStatus();
+    // Do not allow ?workspace=superadmin on tenant API routes to bypass license checks
+    if (!req.tenant) {
+        return next();
+    }
+
+    const status = await checkLicenseStatus(req);
     if (!status.valid) {
         return res.status(402).json({
             error: 'License Required',

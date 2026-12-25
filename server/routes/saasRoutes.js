@@ -2,14 +2,12 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const { signAppToken, getLocalDayKey, computeAuthFingerprint } = require('../utils/sessionAuth');
+const { signAppToken, getJwtSecret, getLocalDayKey, computeAuthFingerprint } = require('../utils/sessionAuth');
 const axios = require('axios');
 const { masterPool, invalidateTenantCache, ensureTenantAppsTable, getTenantAppsMap } = require('../config/tenantManager');
 const tenantProvisioner = require('../services/tenantProvisioner');
 const { extractSubdomain } = require('../middleware/subdomainResolver');
 const { getAppDefinition, isValidAppType, getPublicAppsList } = require('../apps/registry');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'inventorysaas_super_secret_key_v9';
 
 // Reserved subdomains that customers cannot claim
 const RESERVED_SUBDOMAINS = new Set([
@@ -77,7 +75,7 @@ async function verifySuperAdmin(req, res, next) {
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader;
 
     try {
-        const decoded = jwt.verify(token, JWT_SECRET);
+        const decoded = jwt.verify(token, getJwtSecret());
         if (decoded.role !== 'superadmin') {
             return res.status(403).json({ error: 'Access denied: Requires super admin privileges' });
         }
@@ -175,7 +173,7 @@ router.get('/tenant-info', async (req, res) => {
         let tenant = req.tenant;
         if (!tenant) {
             const [rows] = await masterPool.query(
-                'SELECT id, company_name, subdomain, status, plan, app_type FROM tenants WHERE subdomain = ?',
+                'SELECT id, company_name, subdomain, status, license_expires_at, license_note, plan, app_type FROM tenants WHERE subdomain = ?',
                 [sub]
             );
             if (rows.length > 0) {
@@ -186,10 +184,15 @@ router.get('/tenant-info', async (req, res) => {
         if (tenant) {
             const appDef = getAppDefinition(tenant.app_type || 'inventory');
             const { enabledApps } = await getTenantAppsMap(tenant.id, tenant.app_type, tenant.db_name);
+            const isExpired = Boolean(
+                tenant.license_expires_at && new Date(tenant.license_expires_at).getTime() < Date.now()
+            );
             return res.json({
                 company_name: tenant.company_name,
                 subdomain: tenant.subdomain,
                 status: tenant.status,
+                license_expires_at: tenant.license_expires_at || null,
+                is_expired: isExpired,
                 plan: tenant.plan,
                 app_type: appDef.id,
                 app_name: appDef.shortName,
@@ -463,7 +466,8 @@ router.get('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'view
         await ensureTenantAppsTable();
         const [tenants] = await masterPool.query(`
             SELECT id, company_name, subdomain, db_name, owner_name, owner_email, owner_phone,
-                   admin_username, status, plan, COALESCE(app_type, 'inventory') as app_type,
+                   admin_username, status, license_expires_at, license_note, plan,
+                   COALESCE(app_type, 'inventory') as app_type,
                    max_users, created_at, approved_at
             FROM tenants
             ORDER BY id DESC
@@ -504,6 +508,7 @@ router.get('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'view
             pending: enrichedTenants.filter(t => t.status === 'pending').length,
             active: enrichedTenants.filter(t => t.status === 'active').length,
             suspended: enrichedTenants.filter(t => t.status === 'suspended').length,
+            expired: enrichedTenants.filter(t => t.license_expires_at && new Date(t.license_expires_at).getTime() < Date.now()).length,
             byApp
         };
 
@@ -765,6 +770,73 @@ router.post('/admin/tenants/:id/suspend', verifySuperAdmin, requireSuperPerm('te
             success: true,
             status: newStatus,
             message: `Tenant is now ${newStatus}.`
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * PATCH /api/saas/admin/tenants/:id/license
+ * Super Admin activates/disables a tenant workspace and manages subscription expiration
+ */
+router.patch('/admin/tenants/:id/license', verifySuperAdmin, requireSuperPerm('tenants', 'edit'), async (req, res) => {
+    try {
+        const tenantId = req.params.id;
+        const { status, license_expires_at, license_note } = req.body || {};
+
+        const [rows] = await masterPool.query('SELECT id, subdomain, company_name, status, license_expires_at, license_note FROM tenants WHERE id = ?', [tenantId]);
+        if (rows.length === 0) return res.status(404).json({ error: 'Tenant not found' });
+
+        const current = rows[0];
+        const updates = [];
+        const params = [];
+
+        if (status !== undefined) {
+            const cleanStatus = String(status).trim().toLowerCase();
+            if (!['active', 'suspended'].includes(cleanStatus)) {
+                return res.status(400).json({ error: "Status must be 'active' or 'suspended'." });
+            }
+            updates.push('status = ?');
+            params.push(cleanStatus);
+        }
+
+        if (license_expires_at !== undefined) {
+            if (license_expires_at === null || String(license_expires_at).trim() === '') {
+                updates.push('license_expires_at = NULL');
+            } else {
+                const parsed = new Date(license_expires_at);
+                if (Number.isNaN(parsed.getTime())) {
+                    return res.status(400).json({ error: 'Invalid license_expires_at date.' });
+                }
+                const mysqlDt = parsed.toISOString().slice(0, 19).replace('T', ' ');
+                updates.push('license_expires_at = ?');
+                params.push(mysqlDt);
+            }
+        }
+
+        if (license_note !== undefined) {
+            updates.push('license_note = ?');
+            params.push(license_note ? String(license_note).trim().slice(0, 255) : null);
+        }
+
+        if (updates.length === 0) {
+            return res.status(400).json({ error: 'No subscription fields provided to update.' });
+        }
+
+        params.push(tenantId);
+        await masterPool.query(`UPDATE tenants SET ${updates.join(', ')} WHERE id = ?`, params);
+        invalidateTenantCache(current.subdomain);
+
+        const [[updated]] = await masterPool.query(
+            'SELECT id, company_name, subdomain, status, license_expires_at, license_note FROM tenants WHERE id = ?',
+            [tenantId]
+        );
+
+        return res.json({
+            success: true,
+            tenant: updated,
+            message: `Subscription updated for '${updated.company_name}' (${updated.status}).`
         });
     } catch (err) {
         return res.status(500).json({ error: err.message });

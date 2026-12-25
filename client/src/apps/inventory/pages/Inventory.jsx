@@ -950,6 +950,7 @@ const Inventory = ({ user: propUser }) => {
                                     const printWindow = window.open('', '_blank');
                                     const qrCanvas = document.querySelector('#printable-qr canvas');
                                     if (qrCanvas) {
+                                        const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
                                         const qrDataUrl = qrCanvas.toDataURL();
                                         const catObj = categoriesList.find(c => String(c.id) === String(formData.categoryId));
                                         const modObj = modelsList.find(m => String(m.id) === String(formData.modelId));
@@ -958,7 +959,7 @@ const Inventory = ({ user: propUser }) => {
                                         printWindow.document.write(`
                                             <html>
                                                 <head>
-                                                    <title>Asset Tag - ${formData.description}</title>
+                                                    <title>Asset Tag - ${esc(formData.description)}</title>
                                                     <style>
                                                         body { display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; font-family: 'Inter', sans-serif; background: #fff; }
                                                         .label-card { border: 2px solid #000; padding: 25px; text-align: center; border-radius: 15px; width: 320px; }
@@ -971,11 +972,11 @@ const Inventory = ({ user: propUser }) => {
                                                 <body onload="window.print(); window.close();">
                                                     <div class="label-card">
                                                         <img src="${qrDataUrl}" />
-                                                        <h2>${formData.description}</h2>
-                                                        ${catObj ? `<div class="spec-line">Category: ${catObj.name}</div>` : ''}
-                                                        ${modObj ? `<div class="spec-line">Model: ${modObj.name}</div>` : ''}
-                                                        ${unitObj ? `<div class="spec-line">Unit: ${unitObj.name}</div>` : ''}
-                                                        <div class="tag-id">ID: ITEM_${formData.id}</div>
+                                                        <h2>${esc(formData.description)}</h2>
+                                                        ${catObj ? `<div class="spec-line">Category: ${esc(catObj.name)}</div>` : ''}
+                                                        ${modObj ? `<div class="spec-line">Model: ${esc(modObj.name)}</div>` : ''}
+                                                        ${unitObj ? `<div class="spec-line">Unit: ${esc(unitObj.name)}</div>` : ''}
+                                                        <div class="tag-id">ID: ITEM_${esc(formData.id)}</div>
                                                     </div>
                                                 </body>
                                             </html>
@@ -1712,11 +1713,12 @@ const Inventory = ({ user: propUser }) => {
                             </div>
                             <div className="d-flex align-items-center gap-2">
                                 <button className="btn-modern btn-secondary d-flex align-items-center gap-2" onClick={() => {
+                                    const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
                                     const printWindow = window.open('', '_blank');
                                     printWindow.document.write(`
                                         <html>
                                         <head>
-                                            <title>Stock Adjustment - ${selectedAdjustment.id}</title>
+                                            <title>Stock Adjustment - ${esc(selectedAdjustment.id)}</title>
                                             <style>
                                                 body { font-family: 'Inter', Arial, sans-serif; padding: 40px; color: #1e293b; line-height: 1.6; }
                                                 .header { border-bottom: 2px solid #e2e8f0; padding-bottom: 20px; margin-bottom: 30px; }
@@ -1734,40 +1736,40 @@ const Inventory = ({ user: propUser }) => {
                                         <body>
                                             <div class="header">
                                                 <h1 class="title">Stock Adjustment</h1>
-                                                <div class="subtitle">Reference: ${selectedAdjustment.id}</div>
+                                                <div class="subtitle">Reference: ${esc(selectedAdjustment.id)}</div>
                                             </div>
                                             <div class="info-grid">
                                                 <div class="info-box">
                                                     <div class="label">Date</div>
-                                                    <div class="val">${new Date(selectedAdjustment.date).toLocaleString()}</div>
+                                                    <div class="val">${esc(new Date(selectedAdjustment.date).toLocaleString())}</div>
                                                 </div>
                                                 <div class="info-box">
                                                     <div class="label">Recorded By</div>
-                                                    <div class="val">${selectedAdjustment.userName || 'System'}</div>
+                                                    <div class="val">${esc(selectedAdjustment.userName || 'System')}</div>
                                                 </div>
                                             </div>
                                             <div class="info-box" style="margin-bottom: 20px;">
                                                 <div class="label">Item Description</div>
-                                                <div class="val">${selectedAdjustment.itemDesc}</div>
+                                                <div class="val">${esc(selectedAdjustment.itemDesc)}</div>
                                             </div>
                                             <div class="info-grid">
                                                 <div class="info-box">
                                                     <div class="label">Warehouse</div>
-                                                    <div class="val">${selectedAdjustment.warehouseName}</div>
+                                                    <div class="val">${esc(selectedAdjustment.warehouseName)}</div>
                                                 </div>
                                                 <div class="info-box">
                                                     <div class="label">Adjustment Type & Quantity</div>
                                                     <div class="val" style="display: flex; align-items: center; gap: 10px;">
                                                         <span class="type-badge ${selectedAdjustment.adjustmentType === 'Increase' ? 'type-inc' : 'type-dec'}">
-                                                            ${(selectedAdjustment.adjustmentType || '').toUpperCase()}
+                                                            ${esc((selectedAdjustment.adjustmentType || '').toUpperCase())}
                                                         </span>
-                                                        <span>${Number(selectedAdjustment.quantity || 0).toLocaleString()}</span>
+                                                        <span>${esc(Number(selectedAdjustment.quantity || 0).toLocaleString())}</span>
                                                     </div>
                                                 </div>
                                             </div>
                                             <div class="info-box">
                                                 <div class="label">Reason</div>
-                                                <div class="val" style="font-weight: normal;">${selectedAdjustment.reason || 'N/A'}</div>
+                                                <div class="val" style="font-weight: normal;">${esc(selectedAdjustment.reason || 'N/A')}</div>
                                             </div>
                                         </body>
                                         </html>

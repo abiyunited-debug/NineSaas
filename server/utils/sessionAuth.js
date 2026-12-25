@@ -5,8 +5,19 @@ const jwt = require('jsonwebtoken');
 const authFpCache = new Map(); // key: `${tenantKey}:${userId}` -> { exists, afp, role, roleId, ts }
 const CACHE_TTL_MS = 10000;
 
+let _warnedDefaultJwt = false;
 function getJwtSecret() {
-    return process.env.JWT_SECRET || 'inventory_v8_super_secret_jwt_key_2026';
+    if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length > 0) {
+        return process.env.JWT_SECRET.trim();
+    }
+    if (process.env.NODE_ENV === 'production') {
+        throw new Error('FATAL: JWT_SECRET environment variable must be set in production.');
+    }
+    if (!_warnedDefaultJwt) {
+        _warnedDefaultJwt = true;
+        console.warn('[SECURITY WARNING] JWT_SECRET is not set. Using development fallback secret.');
+    }
+    return 'ninesaas_dev_only_jwt_secret_change_me';
 }
 
 function getLocalDayKey(date = new Date()) {

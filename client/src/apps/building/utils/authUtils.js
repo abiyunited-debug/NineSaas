@@ -29,8 +29,7 @@ export const MODULE_TABS = {
         { id: 'ContractTemplate', label: 'Lease Contract Template' },
         { id: 'PaymentMethods', label: 'Payment Methods' },
         { id: 'Modular', label: 'Modular Backup' },
-        { id: 'Telegram', label: 'Telegram Notifications' },
-        { id: 'Licensing', label: 'System Subscription' }
+        { id: 'Telegram', label: 'Telegram Notifications' }
     ]
 };
 
