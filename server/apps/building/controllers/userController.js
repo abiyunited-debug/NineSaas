@@ -2,6 +2,13 @@ const db = require('../config/db');
 const bcrypt = require('bcrypt');
 const { invalidateUserAuthCache } = require('../../../utils/sessionAuth');
 const { clearRolePermissionCache } = require('../../../middleware/permissionMiddleware');
+const { syncUserAcrossApps } = require('../../../utils/multiAppUserSync');
+
+const getTenantKey = (req) => {
+    const sub = req.tenant?.subdomain || req.user?.subdomain || null;
+    if (!sub) return null;
+    return `${sub}:${req.activeApp || 'building'}`;
+};
 
 exports.getUsers = async (req, res) => {
     try {
@@ -43,7 +50,7 @@ exports.createRole = async (req, res) => {
 exports.deleteRole = async (req, res) => {
     try {
         await db.query('DELETE FROM roles WHERE roleId=?', [req.params.id]);
-        invalidateUserAuthCache(req.tenant?.subdomain || null);
+        invalidateUserAuthCache(getTenantKey(req));
         clearRolePermissionCache(req.params.id);
         res.json({ message: 'Role deleted' });
     } catch (error) {
@@ -63,7 +70,7 @@ exports.updateRole = async (req, res) => {
         let permissionsStr = permissions ? JSON.stringify(permissions) : null;
         
         await db.query('UPDATE roles SET role=?, permissions=? WHERE roleId=?', [role, permissionsStr, req.params.id]);
-        invalidateUserAuthCache(req.tenant?.subdomain || null);
+        invalidateUserAuthCache(getTenantKey(req));
         clearRolePermissionCache(req.params.id);
         res.json({ message: 'Role updated' });
     } catch (error) {
@@ -97,7 +104,11 @@ exports.createUser = async (req, res) => {
             'INSERT INTO users (firstName, lastName, username, password, roleId) VALUES (?, ?, ?, ?, ?)',
             [firstName, lastName, username, hash, roleId]
         );
-        res.status(201).json({ message: 'User created' });
+        const syncRes = await syncUserAcrossApps(req, {
+            username, firstName, lastName, passwordHash: hash,
+            appAccess: req.body?.appAccess, syncToApps: req.body?.syncToApps
+        });
+        res.status(201).json({ message: 'User created', syncedApps: syncRes.syncedApps || [] });
     } catch (error) {
         if (error.code === 'ER_DUP_ENTRY') return res.status(400).json({ message: 'Username exists' });
         res.status(500).json({ message: 'Server error' });
@@ -109,6 +120,8 @@ exports.updateUser = async (req, res) => {
         const { id } = req.params;
         const { firstName, lastName, username, password, roleId } = req.body;
         
+        const [[existing]] = await db.query('SELECT password FROM users WHERE id=?', [id]);
+        let effectiveHash = existing?.password || null;
         if (password) {
             if (!isPasswordStrong(password)) {
                 return res.status(400).json({ 
@@ -116,6 +129,7 @@ exports.updateUser = async (req, res) => {
                 });
             }
             const hash = await bcrypt.hash(password, 10);
+            effectiveHash = hash;
             await db.query(
                 'UPDATE users SET firstName=?, lastName=?, username=?, password=?, roleId=? WHERE id=?',
                 [firstName, lastName, username, hash, roleId, id]
@@ -126,8 +140,12 @@ exports.updateUser = async (req, res) => {
                 [firstName, lastName, username, roleId, id]
             );
         }
-        invalidateUserAuthCache(req.tenant?.subdomain || null, id);
-        res.json({ message: 'User updated' });
+        const syncRes = await syncUserAcrossApps(req, {
+            username, firstName, lastName, passwordHash: effectiveHash,
+            appAccess: req.body?.appAccess, syncToApps: req.body?.syncToApps
+        });
+        invalidateUserAuthCache(getTenantKey(req), id);
+        res.json({ message: 'User updated', syncedApps: syncRes.syncedApps || [] });
     } catch (error) {
         res.status(500).json({ message: 'Server error' });
     }
@@ -137,7 +155,7 @@ exports.deleteUser = async (req, res) => {
     try {
         const { id } = req.params;
         await db.query('DELETE FROM users WHERE id=?', [id]);
-        invalidateUserAuthCache(req.tenant?.subdomain || null, id);
+        invalidateUserAuthCache(getTenantKey(req), id);
         res.json({ message: 'User deleted' });
     } catch (error) {
         res.status(500).json({ message: 'Server error' });

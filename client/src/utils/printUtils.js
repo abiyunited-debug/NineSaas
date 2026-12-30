@@ -1,5 +1,8 @@
-export const printElement = (elementId) => {
-    const printContent = document.getElementById(elementId) || document.querySelector('.print-area');
+export const printElement = (elementOrId, docTitle = 'Print Document') => {
+    const printContent = (elementOrId instanceof HTMLElement)
+        ? elementOrId
+        : (typeof elementOrId === 'string' ? document.getElementById(elementOrId) : null)
+          || document.querySelector('.print-area');
     if (!printContent) {
         console.error(`Print element not found.`);
         return;
@@ -35,17 +38,30 @@ export const printElement = (elementId) => {
         }
     });
 
+    const safeTitle = String(docTitle || 'Print Document').replace(/[<>&"]/g, '');
+
     // Write the HTML into the new window
     printWindow.document.write(`
         <!DOCTYPE html>
         <html>
             <head>
-                <title>Print Document</title>
+                <title>${safeTitle}</title>
                 ${styles}
                 <style>
+                    :root, body {
+                        --erp-canvas: #ffffff !important;
+                        --erp-card: #ffffff !important;
+                        --erp-card-alt: #f8fafc !important;
+                        --erp-text: #0f172a !important;
+                        --erp-muted: #475569 !important;
+                        --erp-border: #cbd5e1 !important;
+                        --erp-accent-dk: #1a3a3f !important;
+                        --erp-danger: #dc2626 !important;
+                    }
                     /* Force background to be white and remove modal padding for printing */
                     body, html {
                         background: white !important;
+                        color: #0f172a !important;
                         padding: 0 !important;
                         margin: 0 !important;
                         min-height: auto !important;
@@ -60,6 +76,65 @@ export const printElement = (elementId) => {
                     /* Hide anything marked as no-print */
                     .no-print {
                         display: none !important;
+                    }
+                    /* Show print-only empty filler rows & blocks */
+                    .print-only-row {
+                        display: table-row !important;
+                    }
+                    .print-only-block {
+                        display: block !important;
+                    }
+                    .print-only-flex {
+                        display: flex !important;
+                    }
+                    /* Crisp formal invoice grid table on print */
+                    .print-invoice-table {
+                        width: 100% !important;
+                        border-collapse: collapse !important;
+                        border: 1px solid #64748b !important;
+                    }
+                    .print-invoice-table th,
+                    .print-invoice-table td {
+                        border: 1px solid #94a3b8 !important;
+                        padding: 8px 10px !important;
+                        color: #0f172a !important;
+                        vertical-align: middle !important;
+                    }
+                    .print-invoice-table thead th {
+                        background: #e2e8f0 !important;
+                        color: #0f172a !important;
+                        font-weight: 700 !important;
+                        text-transform: uppercase;
+                        font-size: 11px !important;
+                        letter-spacing: 0.03em;
+                        -webkit-print-color-adjust: exact !important;
+                        print-color-adjust: exact !important;
+                    }
+                    .print-invoice-wrap {
+                        border: none !important;
+                        border-radius: 0 !important;
+                        overflow: visible !important;
+                    }
+                    /* Keep Totals / Subtotal / Withholding locked on the right side */
+                    .print-summary-row {
+                        display: flex !important;
+                        flex-wrap: nowrap !important;
+                        justify-content: space-between !important;
+                        align-items: flex-start !important;
+                        gap: 16px !important;
+                        page-break-inside: avoid !important;
+                    }
+                    .print-totals-box {
+                        margin-left: auto !important;
+                        flex-shrink: 0 !important;
+                        width: 270px !important;
+                        min-width: 250px !important;
+                        border: 1px solid #94a3b8 !important;
+                        border-radius: 4px !important;
+                        padding: 8px 12px !important;
+                        background: #f8fafc !important;
+                        -webkit-print-color-adjust: exact !important;
+                        print-color-adjust: exact !important;
                     }
                 </style>
             </head>

@@ -10,6 +10,9 @@ router.post('/', requirePermission('purchases', 'add'), purchaseController.creat
 // --- VENDOR BALANCES, DEPOSITS, WALLET, LEDGER ---
 router.get('/vendor-balances/overview', vendorCreditController.getVendorBalances);
 router.get('/vendor-ledger/:vendorId', vendorCreditController.getVendorLedger);
+router.post('/vendor-ledger/:vendorId/rebuild', requirePermission('purchases', 'edit'), vendorCreditController.rebuildVendorLedger);
+router.get('/vendors/:vendorId/statement', vendorCreditController.getVendorLedger);
+router.post('/vendors/:vendorId/recalculate-ledger', requirePermission('purchases', 'edit'), vendorCreditController.rebuildVendorLedger);
 router.post('/deposits/purchase', requirePermission('purchases', 'add'), vendorCreditController.addPurchaseDeposit);
 router.get('/deposits/purchase', vendorCreditController.getPurchaseDeposits);
 router.put('/deposits/purchase/:depId', requirePermission('purchases', 'edit'), vendorCreditController.updatePurchaseDeposit);

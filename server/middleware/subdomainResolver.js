@@ -1,5 +1,24 @@
 const { masterPool, getTenantPool, tenantCache, asyncLocalStorage, getTenantAppsMap } = require('../config/tenantManager');
 
+function decodeTokenPayload(req) {
+    let rawToken = null;
+    const rawAuth = req.headers['authorization'] || req.headers['http_authorization'] || req.headers['x-auth-token'] || req.headers['x-access-token'];
+    if (rawAuth && typeof rawAuth === 'string') {
+        rawToken = rawAuth.startsWith('Bearer ') ? rawAuth.slice(7).trim() : rawAuth.trim();
+    }
+    if (!rawToken && req.headers.cookie) {
+        const match = req.headers.cookie.match(/token=([^;]+)/);
+        if (match) rawToken = decodeURIComponent(match[1]).trim();
+    }
+    if (!rawToken || rawToken === 'null' || rawToken === 'undefined') return null;
+    try {
+        const jwt = require('jsonwebtoken');
+        return jwt.decode(rawToken);
+    } catch (_) {
+        return null;
+    }
+}
+
 function detectAppFromRequest(req, tenant) {
     const p = req.path || '';
     if (p.startsWith('/inv/') || p === '/inv') return 'inventory';
@@ -10,6 +29,13 @@ function detectAppFromRequest(req, tenant) {
     if (hdrApp && tenant?.apps && tenant.apps[hdrApp]) {
         return hdrApp;
     }
+
+    const decoded = decodeTokenPayload(req);
+    const tokenApp = String(decoded?.appType || '').trim().toLowerCase();
+    if (tokenApp && tenant?.apps && tenant.apps[tokenApp]) {
+        return tokenApp;
+    }
+
     return String(tenant?.app_type || 'inventory').trim().toLowerCase();
 }
 

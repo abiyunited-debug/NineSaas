@@ -4,23 +4,170 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { signAppToken, getJwtSecret, getLocalDayKey, computeAuthFingerprint } = require('../utils/sessionAuth');
 const axios = require('axios');
-const { masterPool, invalidateTenantCache, ensureTenantAppsTable, getTenantAppsMap } = require('../config/tenantManager');
+const {
+    masterPool,
+    invalidateTenantCache,
+    ensureTenantAppsTable,
+    getTenantAppsMap,
+    closeTenantPool,
+    validateSafeTenantDbName
+} = require('../config/tenantManager');
 const tenantProvisioner = require('../services/tenantProvisioner');
+const cpanelService = require('../services/cpanelService');
 const { extractSubdomain } = require('../middleware/subdomainResolver');
 const { getAppDefinition, isValidAppType, getPublicAppsList } = require('../apps/registry');
 
 // Reserved subdomains that customers cannot claim
 const RESERVED_SUBDOMAINS = new Set([
     'admin', 'superadmin', 'api', 'app', 'www', 'mail', 'ftp', 'cpanel', 'whm',
-    'webmail', 'test', 'demo', 'staging', 'dev', 'portal', 'static', 'auth'
+    'webmail', 'test', 'demo', 'staging', 'dev', 'portal', 'static', 'auth',
+    'billing', 'support', 'status'
 ]);
+
+const ALLOWED_SUPER_MODULES = ['tenants', 'users', 'roles', 'settings', 'audit'];
 
 const DEFAULT_FULL_PERMISSIONS = {
     tenants: { view: true, add: true, edit: true, delete: true },
     users: { view: true, add: true, edit: true, delete: true },
     roles: { view: true, add: true, edit: true, delete: true },
-    settings: { view: true, add: true, edit: true, delete: true }
+    settings: { view: true, add: true, edit: true, delete: true },
+    audit: { view: true, add: false, edit: false, delete: false }
 };
+
+const DEFAULT_EMPTY_PERMISSIONS = {
+    tenants: { view: false, add: false, edit: false, delete: false },
+    users: { view: false, add: false, edit: false, delete: false },
+    roles: { view: false, add: false, edit: false, delete: false },
+    settings: { view: false, add: false, edit: false, delete: false },
+    audit: { view: false, add: false, edit: false, delete: false }
+};
+
+function sanitizeRolePermissions(raw) {
+    const out = {};
+    for (const mod of ALLOWED_SUPER_MODULES) {
+        const src = raw && typeof raw === 'object' ? raw[mod] : null;
+        if (mod === 'audit') {
+            out.audit = { view: Boolean(src?.view), add: false, edit: false, delete: false };
+        } else {
+            out[mod] = {
+                view: Boolean(src?.view || src?.add || src?.edit || src?.delete),
+                add: Boolean(src?.add),
+                edit: Boolean(src?.edit),
+                delete: Boolean(src?.delete)
+            };
+        }
+    }
+    return out;
+}
+
+function isStrongPassword(password) {
+    if (!password || String(password).length < 8) return false;
+    const p = String(password);
+    return /[A-Z]/.test(p) && /[a-z]/.test(p) && /\d/.test(p) && /[^A-Za-z0-9]/.test(p);
+}
+
+function maskBotToken(token) {
+    const t = String(token || '').trim();
+    if (!t) return '';
+    if (t.length <= 8) return '••••••••';
+    return `${t.slice(0, 4)}••••••••••••••${t.slice(-4)}`;
+}
+
+// Sliding in-memory login rate limiter (max 10 failed attempts per IP+username per 15 min)
+const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_FAILURES = 10;
+
+function getLoginAttemptKey(req, username) {
+    const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || 'unknown';
+    return `${ip}:${String(username || '').trim().toLowerCase()}`;
+}
+
+function checkLoginRateLimit(key) {
+    const now = Date.now();
+    const arr = (loginAttempts.get(key) || []).filter(ts => now - ts < LOGIN_WINDOW_MS);
+    loginAttempts.set(key, arr);
+    if (arr.length >= MAX_LOGIN_FAILURES) {
+        const retryAfterSec = Math.max(1, Math.ceil((LOGIN_WINDOW_MS - (now - arr[0])) / 1000));
+        return { blocked: true, retryAfterSec };
+    }
+    return { blocked: false, retryAfterSec: 0 };
+}
+
+function recordLoginFailure(key) {
+    const now = Date.now();
+    const arr = (loginAttempts.get(key) || []).filter(ts => now - ts < LOGIN_WINDOW_MS);
+    arr.push(now);
+    loginAttempts.set(key, arr);
+}
+
+function clearLoginFailures(key) {
+    loginAttempts.delete(key);
+}
+
+let auditTableReady = false;
+async function ensureSuperAdminAuditTable() {
+    if (auditTableReady) return;
+    try {
+        await masterPool.query(`
+            CREATE TABLE IF NOT EXISTS super_admin_audit_logs (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                actor_id INT NULL,
+                actor_username VARCHAR(100) NOT NULL,
+                actor_role VARCHAR(100) NOT NULL,
+                action VARCHAR(64) NOT NULL,
+                target VARCHAR(255) NOT NULL,
+                details TEXT NULL,
+                severity ENUM('info','warning','critical') NOT NULL DEFAULT 'info',
+                ip_address VARCHAR(64) NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_created_at (created_at),
+                INDEX idx_severity (severity),
+                INDEX idx_action (action)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        `);
+        await masterPool.query('ALTER TABLE super_admin_settings ADD COLUMN bot_username VARCHAR(120) NULL').catch(() => {});
+        await masterPool.query('ALTER TABLE super_admin_settings ADD COLUMN notify_on_expiring_license TINYINT(1) NOT NULL DEFAULT 1').catch(() => {});
+        await masterPool.query('ALTER TABLE super_admin_settings ADD COLUMN last_tested_at DATETIME NULL').catch(() => {});
+        auditTableReady = true;
+    } catch (err) {
+        console.warn('[SUPERADMIN AUDIT INIT NOTICE]', err.message);
+    }
+}
+
+async function recordSuperAudit(req, { action, target, details = null, severity = 'info' }) {
+    try {
+        await ensureSuperAdminAuditTable();
+        const actor = req.superAdmin || {};
+        const ip = req.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req.ip || null;
+        await masterPool.query(
+            `INSERT INTO super_admin_audit_logs (actor_id, actor_username, actor_role, action, target, details, severity, ip_address)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                actor.id || null,
+                actor.username || 'system',
+                actor.role_name || 'Super Admin',
+                String(action || 'ACTION').slice(0, 64),
+                String(target || '—').slice(0, 255),
+                details ? String(details) : null,
+                ['info', 'warning', 'critical'].includes(severity) ? severity : 'info',
+                ip ? String(ip).slice(0, 64) : null
+            ]
+        );
+    } catch (err) {
+        console.warn('[SUPERADMIN AUDIT WRITE NOTICE]', err.message);
+    }
+}
+
+async function countActiveSystemSuperAdmins() {
+    const [[row]] = await masterPool.query(`
+        SELECT COUNT(*) AS cnt
+        FROM super_admins sa
+        JOIN super_admin_roles r ON sa.role_id = r.id
+        WHERE r.is_system = 1 AND COALESCE(sa.status, 'active') = 'active'
+    `);
+    return Number(row?.cnt || 0);
+}
 
 function parseChatIds(raw) {
     return String(raw || '')
@@ -397,6 +544,15 @@ router.post('/admin/login', async (req, res) => {
             return res.status(400).json({ error: 'Username and password are required' });
         }
 
+        const attemptKey = getLoginAttemptKey(req, username);
+        const limitState = checkLoginRateLimit(attemptKey);
+        if (limitState.blocked) {
+            res.set('Retry-After', String(limitState.retryAfterSec));
+            return res.status(429).json({
+                error: `Too many failed login attempts. Try again in ${Math.ceil(limitState.retryAfterSec / 60)} minute(s).`
+            });
+        }
+
         const [rows] = await masterPool.query(`
             SELECT sa.*, COALESCE(sa.status, 'active') AS account_status,
                    r.name AS role_name, r.permissions AS role_permissions, COALESCE(r.is_system, 0) AS is_system
@@ -406,18 +562,23 @@ router.post('/admin/login', async (req, res) => {
             LIMIT 1
         `, [username.trim()]);
         if (rows.length === 0) {
+            recordLoginFailure(attemptKey);
             return res.status(401).json({ error: 'Invalid super admin credentials' });
         }
 
         const admin = rows[0];
         if (admin.account_status !== 'active') {
+            recordLoginFailure(attemptKey);
             return res.status(403).json({ error: 'This Super Admin account is inactive. Contact an administrator.' });
         }
 
         const match = await bcrypt.compare(password, admin.password_hash);
         if (!match) {
+            recordLoginFailure(attemptKey);
             return res.status(401).json({ error: 'Invalid super admin credentials' });
         }
+
+        clearLoginFailures(attemptKey);
 
         const permissions = admin.is_system
             ? DEFAULT_FULL_PERMISSIONS
@@ -524,6 +685,7 @@ router.get('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'view
  */
 router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add'), async (req, res) => {
     try {
+        await ensureTenantAppsTable();
         const {
             company_name,
             subdomain,
@@ -532,7 +694,9 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
             owner_phone,
             admin_username = 'admin',
             admin_password,
-            plan = 'standard',
+            plan = 'Starter',
+            license_expires_at = null,
+            license_note = null,
             app_type = 'inventory',
             enabled_apps = null,
             provisionNow = false
@@ -540,6 +704,12 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
 
         if (!company_name || !subdomain || !owner_name || !owner_email || !admin_password) {
             return res.status(400).json({ error: 'Company name, subdomain, owner name, email, and password are required.' });
+        }
+
+        if (!isStrongPassword(admin_password)) {
+            return res.status(400).json({
+                error: 'Initial admin password must be at least 8 characters and include uppercase, lowercase, number, and special character.'
+            });
         }
 
         const requestedApps = Array.isArray(enabled_apps) && enabled_apps.length > 0
@@ -552,7 +722,7 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
         const resolvedAppType = requestedApps[0];
         const appDef = getAppDefinition(resolvedAppType);
 
-        const cleanSub = subdomain.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+        const cleanSub = subdomain.trim().toLowerCase();
         if (!/^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/.test(cleanSub) || RESERVED_SUBDOMAINS.has(cleanSub)) {
             return res.status(400).json({ error: 'Invalid or reserved subdomain format.' });
         }
@@ -565,14 +735,23 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
             return res.status(400).json({ error: 'Subdomain or Email is already registered.' });
         }
 
+        let mysqlExpiry = null;
+        if (license_expires_at && String(license_expires_at).trim() !== '') {
+            const parsed = new Date(license_expires_at);
+            if (Number.isNaN(parsed.getTime())) {
+                return res.status(400).json({ error: 'Invalid license_expires_at date.' });
+            }
+            mysqlExpiry = parsed.toISOString().slice(0, 19).replace('T', ' ');
+        }
+
         const passwordHash = await bcrypt.hash(admin_password, 10);
         const dbName = tenantProvisioner.getTenantDbName(cleanSub);
 
         const [result] = await masterPool.query(`
             INSERT INTO tenants (
                 company_name, subdomain, db_name, owner_name, owner_email, owner_phone,
-                admin_username, admin_password_hash, status, plan, app_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                admin_username, admin_password_hash, status, plan, license_expires_at, license_note, app_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
         `, [
             company_name.trim(),
             cleanSub,
@@ -583,6 +762,8 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
             admin_username.trim(),
             passwordHash,
             plan,
+            mysqlExpiry,
+            license_note ? String(license_note).trim().slice(0, 255) : null,
             appDef.id
         ]);
 
@@ -595,7 +776,14 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
                 const r = await tenantProvisioner.provisionAdditionalApp(tenantId, extraApp);
                 extraResults.push(r);
             }
+            await masterPool.query('UPDATE tenant_apps SET provisioned_at = NOW() WHERE tenant_id = ? AND status = "active"', [tenantId]).catch(() => {});
             const appNames = requestedApps.map(id => getAppDefinition(id).shortName).join(' + ');
+            await recordSuperAudit(req, {
+                action: 'TENANT_PROVISIONED',
+                target: cleanSub,
+                details: `Created & provisioned ${appNames} (${company_name.trim()})`,
+                severity: 'info'
+            });
             sendSuperAdminTelegram(
                 `🏢 *New Workspace Created & Provisioned*\n` +
                 `• *Apps:* ${appNames}\n` +
@@ -615,9 +803,29 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
             });
         }
 
+        // Preserve ALL selected apps as status = 'pending' with deterministic db_name
+        for (let i = 0; i < requestedApps.length; i++) {
+            const appKey = requestedApps[i];
+            const appDb = i === 0 ? dbName : tenantProvisioner.getAppDbName(cleanSub, appKey);
+            await masterPool.query(
+                `INSERT INTO tenant_apps (tenant_id, app_type, db_name, status)
+                 VALUES (?, ?, ?, 'pending')
+                 ON DUPLICATE KEY UPDATE db_name = VALUES(db_name), status = 'pending'`,
+                [tenantId, appKey, appDb]
+            );
+        }
+
+        const appNames = requestedApps.map(id => getAppDefinition(id).shortName).join(' + ');
+        await recordSuperAudit(req, {
+            action: 'TENANT_CREATED',
+            target: cleanSub,
+            details: `Queued pending workspace (${appNames}) for ${company_name.trim()}`,
+            severity: 'info'
+        });
+
         sendSuperAdminTelegram(
             `🆕 *New Workspace Created (Pending)*\n` +
-            `• *App:* ${appDef.shortName}\n` +
+            `• *Apps:* ${appNames}\n` +
             `• *Company:* ${company_name.trim()}\n` +
             `• *Subdomain:* \`${cleanSub}\`\n` +
             `• *Owner:* ${owner_name.trim()} (${owner_email.trim().toLowerCase()})\n` +
@@ -629,7 +837,7 @@ router.post('/admin/tenants', verifySuperAdmin, requireSuperPerm('tenants', 'add
         return res.status(201).json({
             success: true,
             provisioned: false,
-            message: `${appDef.shortName} workspace '${cleanSub}' created as pending. Click Approve & Provision when ready.`
+            message: `${appNames} workspace '${cleanSub}' created as pending. Click Approve & Provision when ready.`
         });
     } catch (err) {
         console.error('[ADMIN CREATE TENANT ERROR]', err);
@@ -649,7 +857,14 @@ router.post('/admin/tenants/:id/apps', verifySuperAdmin, requireSuperPerm('tenan
             return res.status(400).json({ error: `Unsupported app_type '${app_type}'.` });
         }
         const result = await tenantProvisioner.provisionAdditionalApp(tenantId, app_type, { customDbName });
+        await masterPool.query('UPDATE tenant_apps SET provisioned_at = NOW() WHERE tenant_id = ? AND app_type = ?', [tenantId, app_type]).catch(() => {});
         const appDef = getAppDefinition(app_type);
+        await recordSuperAudit(req, {
+            action: 'APP_PROVISIONED',
+            target: `tenant:${tenantId}/${app_type}`,
+            details: `Provisioned ${appDef.shortName} (${result.dbName || ''})`,
+            severity: 'info'
+        });
         return res.json({
             success: true,
             message: result.alreadyProvisioned
@@ -686,6 +901,12 @@ router.patch('/admin/tenants/:id/apps/:appType', verifySuperAdmin, requireSuperP
             [nextStatus, tenantId, appType]
         );
         invalidateTenantCache(tRows[0].subdomain);
+        await recordSuperAudit(req, {
+            action: 'APP_TOGGLED',
+            target: `${tRows[0].subdomain}/${appType}`,
+            details: `Set app status to ${nextStatus}`,
+            severity: nextStatus === 'disabled' ? 'warning' : 'info'
+        });
         return res.json({ success: true, message: `Application '${appType}' marked as ${nextStatus}.` });
     } catch (err) {
         return res.status(500).json({ error: err.message });
@@ -729,11 +950,40 @@ router.patch('/admin/tenants/:id/app-type', verifySuperAdmin, requireSuperPerm('
  */
 router.post('/admin/tenants/:id/approve', verifySuperAdmin, requireSuperPerm('tenants', 'edit'), async (req, res) => {
     try {
-        const tenantId = req.params.id;
+        await ensureTenantAppsTable();
+        const tenantId = Number(req.params.id);
+        const [pendingApps] = await masterPool.query(
+            "SELECT app_type, db_name FROM tenant_apps WHERE tenant_id = ? AND status = 'pending' ORDER BY id ASC",
+            [tenantId]
+        );
+
         const result = await tenantProvisioner.provisionTenant(tenantId);
+        const primaryType = String(result.app_type || 'inventory').toLowerCase();
+
+        const extraProvisioned = [];
+        for (const pa of pendingApps) {
+            const k = String(pa.app_type || '').toLowerCase();
+            if (!k || k === primaryType) continue;
+            const r = await tenantProvisioner.provisionAdditionalApp(tenantId, k, { customDbName: pa.db_name });
+            extraProvisioned.push(r);
+        }
+
+        await masterPool.query(
+            "UPDATE tenant_apps SET status = 'active', provisioned_at = NOW() WHERE tenant_id = ? AND status IN ('pending','active')",
+            [tenantId]
+        ).catch(() => {});
+        invalidateTenantCache(result.subdomain);
+
+        await recordSuperAudit(req, {
+            action: 'TENANT_PROVISIONED',
+            target: result.subdomain,
+            details: `Approved & provisioned ${result.app_name}${extraProvisioned.length ? ` + ${extraProvisioned.length} queued app(s)` : ''}`,
+            severity: 'info'
+        });
+
         sendSuperAdminTelegram(
             `✅ *Workspace Approved & Activated*\n` +
-            `• *App:* ${result.app_name}\n` +
+            `• *App:* ${result.app_name}${extraProvisioned.length ? ` (+${extraProvisioned.length} apps)` : ''}\n` +
             `• *Subdomain:* \`${result.subdomain}\`\n` +
             `• *Database:* \`${result.dbName || ''}\`\n` +
             `• *Approved By:* ${req.superAdmin?.username || 'superadmin'}`,
@@ -742,7 +992,8 @@ router.post('/admin/tenants/:id/approve', verifySuperAdmin, requireSuperPerm('te
         return res.json({
             success: true,
             message: `${result.app_name} workspace '${result.subdomain}' has been successfully provisioned and activated!`,
-            details: result
+            details: result,
+            extraApps: extraProvisioned
         });
     } catch (err) {
         console.error('[APPROVE TENANT ERROR]', err);
@@ -752,7 +1003,7 @@ router.post('/admin/tenants/:id/approve', verifySuperAdmin, requireSuperPerm('te
 
 /**
  * POST /api/saas/admin/tenants/:id/suspend
- * Suspend or reactivate a tenant workspace
+ * Suspend or reactivate an already-provisioned tenant workspace (blocks pending/rejected)
  */
 router.post('/admin/tenants/:id/suspend', verifySuperAdmin, requireSuperPerm('tenants', 'edit'), async (req, res) => {
     try {
@@ -760,11 +1011,23 @@ router.post('/admin/tenants/:id/suspend', verifySuperAdmin, requireSuperPerm('te
         const [rows] = await masterPool.query('SELECT subdomain, status FROM tenants WHERE id = ?', [tenantId]);
         if (rows.length === 0) return res.status(404).json({ error: 'Tenant not found' });
 
-        const currentStatus = rows[0].status;
-        const newStatus = currentStatus === 'active' ? 'suspended' : 'active';
+        const currentStatus = String(rows[0].status || '').toLowerCase();
+        if (currentStatus === 'pending' || currentStatus === 'rejected') {
+            return res.status(400).json({
+                error: 'Pending workspaces must be approved and provisioned before suspending or activating.'
+            });
+        }
 
+        const newStatus = currentStatus === 'active' ? 'suspended' : 'active';
         await masterPool.query('UPDATE tenants SET status = ? WHERE id = ?', [newStatus, tenantId]);
         invalidateTenantCache(rows[0].subdomain);
+
+        await recordSuperAudit(req, {
+            action: newStatus === 'suspended' ? 'TENANT_SUSPENDED' : 'TENANT_REACTIVATED',
+            target: rows[0].subdomain,
+            details: `Workspace status changed from ${currentStatus} to ${newStatus}`,
+            severity: newStatus === 'suspended' ? 'warning' : 'info'
+        });
 
         return res.json({
             success: true,
@@ -778,14 +1041,14 @@ router.post('/admin/tenants/:id/suspend', verifySuperAdmin, requireSuperPerm('te
 
 /**
  * PATCH /api/saas/admin/tenants/:id/license
- * Super Admin activates/disables a tenant workspace and manages subscription expiration
+ * Super Admin updates plan, status (never bypassing pending provisioning), and subscription expiration
  */
 router.patch('/admin/tenants/:id/license', verifySuperAdmin, requireSuperPerm('tenants', 'edit'), async (req, res) => {
     try {
         const tenantId = req.params.id;
-        const { status, license_expires_at, license_note } = req.body || {};
+        const { status, plan, license_expires_at, license_note } = req.body || {};
 
-        const [rows] = await masterPool.query('SELECT id, subdomain, company_name, status, license_expires_at, license_note FROM tenants WHERE id = ?', [tenantId]);
+        const [rows] = await masterPool.query('SELECT id, subdomain, company_name, status, plan, license_expires_at, license_note FROM tenants WHERE id = ?', [tenantId]);
         if (rows.length === 0) return res.status(404).json({ error: 'Tenant not found' });
 
         const current = rows[0];
@@ -797,8 +1060,16 @@ router.patch('/admin/tenants/:id/license', verifySuperAdmin, requireSuperPerm('t
             if (!['active', 'suspended'].includes(cleanStatus)) {
                 return res.status(400).json({ error: "Status must be 'active' or 'suspended'." });
             }
+            if (String(current.status || '').toLowerCase() === 'pending' && cleanStatus === 'active') {
+                return res.status(400).json({ error: 'Pending workspaces cannot be activated via license edit. Approve & Provision first.' });
+            }
             updates.push('status = ?');
             params.push(cleanStatus);
+        }
+
+        if (plan !== undefined && String(plan).trim() !== '') {
+            updates.push('plan = ?');
+            params.push(String(plan).trim().slice(0, 50));
         }
 
         if (license_expires_at !== undefined) {
@@ -829,9 +1100,16 @@ router.patch('/admin/tenants/:id/license', verifySuperAdmin, requireSuperPerm('t
         invalidateTenantCache(current.subdomain);
 
         const [[updated]] = await masterPool.query(
-            'SELECT id, company_name, subdomain, status, license_expires_at, license_note FROM tenants WHERE id = ?',
+            'SELECT id, company_name, subdomain, status, plan, license_expires_at, license_note FROM tenants WHERE id = ?',
             [tenantId]
         );
+
+        await recordSuperAudit(req, {
+            action: 'LICENSE_UPDATED',
+            target: current.subdomain,
+            details: `Plan: ${updated.plan}, Status: ${updated.status}, Expires: ${updated.license_expires_at || 'Perpetual'}`,
+            severity: 'info'
+        });
 
         return res.json({
             success: true,
@@ -845,31 +1123,74 @@ router.patch('/admin/tenants/:id/license', verifySuperAdmin, requireSuperPerm('t
 
 /**
  * DELETE /api/saas/admin/tenants/:id
- * Delete or reject a tenant
+ * Safe multi-DB tenant deletion requiring confirmSubdomain + pool close + safe DB validation
  */
 router.delete('/admin/tenants/:id', verifySuperAdmin, requireSuperPerm('tenants', 'delete'), async (req, res) => {
     try {
-        const tenantId = req.params.id;
-        const dropDb = req.query.dropDb === 'true';
+        await ensureTenantAppsTable();
+        const tenantId = Number(req.params.id);
+        const dropDb = req.query.dropDb === 'true' || req.body?.dropDb === true;
+        const confirmSub = String(req.body?.confirmSubdomain || req.headers['x-confirm-subdomain'] || '').trim().toLowerCase();
 
-        const [rows] = await masterPool.query('SELECT subdomain, db_name FROM tenants WHERE id = ?', [tenantId]);
+        const [rows] = await masterPool.query('SELECT subdomain, db_name, company_name FROM tenants WHERE id = ?', [tenantId]);
         if (rows.length === 0) return res.status(404).json({ error: 'Tenant not found' });
 
-        const { subdomain, db_name } = rows[0];
+        const { subdomain, db_name, company_name } = rows[0];
+        if (!confirmSub || confirmSub !== String(subdomain).trim().toLowerCase()) {
+            return res.status(400).json({
+                error: `Confirmation mismatch: provide confirmSubdomain matching '${subdomain}'.`
+            });
+        }
 
+        const droppedDbs = [];
         if (dropDb) {
-            try {
-                await masterPool.query(`DROP DATABASE IF EXISTS \`${db_name}\`;`);
-                console.log(`[DELETED] Database ${db_name} dropped.`);
-            } catch (dropErr) {
-                console.warn(`[WARN] Could not drop DB ${db_name}:`, dropErr.message);
+            const [appRows] = await masterPool.query(
+                "SELECT db_name FROM tenant_apps WHERE tenant_id = ? AND status != 'pending' AND db_name IS NOT NULL AND db_name != ''",
+                [tenantId]
+            );
+            const allDbs = new Set();
+            if (db_name) allDbs.add(String(db_name).trim());
+            for (const ar of appRows) allDbs.add(String(ar.db_name).trim());
+
+            for (const dbToDrop of allDbs) {
+                const check = validateSafeTenantDbName(dbToDrop);
+                if (!check.ok) {
+                    return res.status(400).json({ error: check.reason });
+                }
+            }
+
+            for (const dbToDrop of allDbs) {
+                await closeTenantPool(dbToDrop);
+                try {
+                    await masterPool.query(`DROP DATABASE IF EXISTS \`${dbToDrop}\`;`);
+                    droppedDbs.push(dbToDrop);
+                } catch (dropErr) {
+                    if (cpanelService.isConfigured() && typeof cpanelService.deleteDatabase === 'function') {
+                        await cpanelService.deleteDatabase(dbToDrop).catch(() => {});
+                        droppedDbs.push(dbToDrop);
+                    } else {
+                        console.warn(`[WARN] Could not drop DB ${dbToDrop}:`, dropErr.message);
+                    }
+                }
             }
         }
 
+        await masterPool.query('DELETE FROM tenant_apps WHERE tenant_id = ?', [tenantId]);
         await masterPool.query('DELETE FROM tenants WHERE id = ?', [tenantId]);
         invalidateTenantCache(subdomain);
 
-        return res.json({ success: true, message: `Tenant '${subdomain}' deleted successfully.` });
+        await recordSuperAudit(req, {
+            action: 'TENANT_DELETED',
+            target: subdomain,
+            details: `Deleted '${company_name}' (${subdomain}). Dropped DBs: ${droppedDbs.length ? droppedDbs.join(', ') : 'None (preserved)'}`,
+            severity: 'critical'
+        });
+
+        return res.json({
+            success: true,
+            droppedDatabases: droppedDbs,
+            message: `Tenant '${subdomain}' deleted successfully.`
+        });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
@@ -907,16 +1228,27 @@ router.post('/admin/users', verifySuperAdmin, requireSuperPerm('users', 'add'), 
         if (!name || !username || !password) {
             return res.status(400).json({ error: 'Full name, username, and password are required.' });
         }
+        if (!role_id) {
+            return res.status(400).json({ error: 'An explicit role_id is required.' });
+        }
+        if (!isStrongPassword(password)) {
+            return res.status(400).json({
+                error: 'Password must be at least 8 characters and include uppercase, lowercase, number, and special character.'
+            });
+        }
+
+        const [[targetRole]] = await masterPool.query('SELECT id, name, COALESCE(is_system, 0) AS is_system FROM super_admin_roles WHERE id = ?', [Number(role_id)]);
+        if (!targetRole) {
+            return res.status(400).json({ error: 'Selected role does not exist.' });
+        }
+        if (targetRole.is_system && !req.superAdmin.is_system) {
+            return res.status(403).json({ error: 'Only a System Super Admin can assign the System Super Admin role.' });
+        }
+
         const cleanUser = username.trim().toLowerCase();
         const [dup] = await masterPool.query('SELECT id FROM super_admins WHERE LOWER(username) = ?', [cleanUser]);
         if (dup.length > 0) {
             return res.status(400).json({ error: `Username '${cleanUser}' is already taken.` });
-        }
-
-        let resolvedRoleId = role_id ? Number(role_id) : null;
-        if (!resolvedRoleId) {
-            const [[rRow]] = await masterPool.query('SELECT id FROM super_admin_roles ORDER BY id ASC LIMIT 1');
-            resolvedRoleId = rRow ? rRow.id : 1;
         }
 
         const passwordHash = await bcrypt.hash(password, 10);
@@ -924,15 +1256,20 @@ router.post('/admin/users', verifySuperAdmin, requireSuperPerm('users', 'add'), 
 
         const [result] = await masterPool.query(
             'INSERT INTO super_admins (username, password_hash, name, email, role, role_id, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [cleanUser, passwordHash, name.trim(), email ? email.trim().toLowerCase() : null, 'superadmin', resolvedRoleId, safeStatus]
+            [cleanUser, passwordHash, name.trim(), email ? email.trim().toLowerCase() : null, 'superadmin', targetRole.id, safeStatus]
         );
-        const [[roleRow]] = await masterPool.query('SELECT name FROM super_admin_roles WHERE id = ? LIMIT 1', [resolvedRoleId]);
+        await recordSuperAudit(req, {
+            action: 'ADMIN_USER_SAVED',
+            target: cleanUser,
+            details: `Created portal operator '${name.trim()}' with role '${targetRole.name}' (${safeStatus})`,
+            severity: targetRole.is_system ? 'warning' : 'info'
+        });
         sendSuperAdminTelegram(
             `👤 *New SuperAdmin User Created*\n` +
             `• *Name:* ${name.trim()}\n` +
             `• *Username:* \`${cleanUser}\`\n` +
             `${email ? `• *Email:* ${email.trim().toLowerCase()}\n` : ''}` +
-            `• *Role:* ${roleRow?.name || 'Super Admin'}\n` +
+            `• *Role:* ${targetRole.name}\n` +
             `• *Status:* ${safeStatus}\n` +
             `• *Created By:* ${req.superAdmin?.username || 'superadmin'}`,
             'notify_on_new_user'
@@ -954,8 +1291,22 @@ router.put('/admin/users/:id', verifySuperAdmin, requireSuperPerm('users', 'edit
             return res.status(400).json({ error: 'Full name and username are required.' });
         }
 
-        const [existingRows] = await masterPool.query('SELECT * FROM super_admins WHERE id = ?', [targetId]);
+        const [existingRows] = await masterPool.query(`
+            SELECT sa.*, COALESCE(r.is_system, 0) AS current_is_system
+            FROM super_admins sa
+            LEFT JOIN super_admin_roles r ON sa.role_id = r.id
+            WHERE sa.id = ?
+        `, [targetId]);
         if (existingRows.length === 0) return res.status(404).json({ error: 'User not found.' });
+        const existing = existingRows[0];
+
+        const resolvedRoleId = role_id ? Number(role_id) : existing.role_id;
+        const [[newRole]] = await masterPool.query('SELECT id, name, COALESCE(is_system, 0) AS is_system FROM super_admin_roles WHERE id = ?', [resolvedRoleId]);
+        if (!newRole) return res.status(400).json({ error: 'Selected role does not exist.' });
+
+        if (!req.superAdmin.is_system && (existing.current_is_system || newRole.is_system)) {
+            return res.status(403).json({ error: 'Only a System Super Admin can modify a System Super Admin user or assign the System role.' });
+        }
 
         const cleanUser = username.trim().toLowerCase();
         const [dup] = await masterPool.query('SELECT id FROM super_admins WHERE LOWER(username) = ? AND id != ?', [cleanUser, targetId]);
@@ -968,19 +1319,41 @@ router.put('/admin/users/:id', verifySuperAdmin, requireSuperPerm('users', 'edit
             return res.status(400).json({ error: 'You cannot deactivate your own active session.' });
         }
 
-        const resolvedRoleId = role_id ? Number(role_id) : existingRows[0].role_id;
+        // Last active System Super Admin guard
+        if (existing.current_is_system && (existing.status || 'active') === 'active') {
+            if (safeStatus === 'inactive' || !newRole.is_system) {
+                const activeSysAdmins = await countActiveSystemSuperAdmins();
+                if (activeSysAdmins <= 1) {
+                    return res.status(400).json({ error: 'Cannot deactivate or demote the last active System Super Admin.' });
+                }
+            }
+        }
+
         if (password && password.trim()) {
+            if (!isStrongPassword(password.trim())) {
+                return res.status(400).json({
+                    error: 'Password must be at least 8 characters and include uppercase, lowercase, number, and special character.'
+                });
+            }
             const passwordHash = await bcrypt.hash(password.trim(), 10);
             await masterPool.query(
                 'UPDATE super_admins SET name = ?, username = ?, email = ?, password_hash = ?, role_id = ?, status = ? WHERE id = ?',
-                [name.trim(), cleanUser, email ? email.trim().toLowerCase() : null, passwordHash, resolvedRoleId, safeStatus, targetId]
+                [name.trim(), cleanUser, email ? email.trim().toLowerCase() : null, passwordHash, newRole.id, safeStatus, targetId]
             );
         } else {
             await masterPool.query(
                 'UPDATE super_admins SET name = ?, username = ?, email = ?, role_id = ?, status = ? WHERE id = ?',
-                [name.trim(), cleanUser, email ? email.trim().toLowerCase() : null, resolvedRoleId, safeStatus, targetId]
+                [name.trim(), cleanUser, email ? email.trim().toLowerCase() : null, newRole.id, safeStatus, targetId]
             );
         }
+
+        await recordSuperAudit(req, {
+            action: 'ADMIN_USER_SAVED',
+            target: cleanUser,
+            details: `Updated operator '${name.trim()}' (role: ${newRole.name}, status: ${safeStatus})`,
+            severity: safeStatus === 'inactive' ? 'warning' : 'info'
+        });
+
         return res.json({ success: true, message: `User '${cleanUser}' updated successfully.` });
     } catch (err) {
         return res.status(500).json({ error: err.message });
@@ -996,11 +1369,33 @@ router.delete('/admin/users/:id', verifySuperAdmin, requireSuperPerm('users', 'd
         if (targetId === req.superAdmin.id) {
             return res.status(400).json({ error: 'You cannot delete your own account.' });
         }
-        const [[cnt]] = await masterPool.query("SELECT COUNT(*) AS c FROM super_admins WHERE COALESCE(status, 'active') = 'active'");
-        if (cnt.c <= 1) {
-            return res.status(400).json({ error: 'Cannot delete the last active Super Admin account.' });
+
+        const [rows] = await masterPool.query(`
+            SELECT sa.username, COALESCE(sa.status, 'active') AS status, COALESCE(r.is_system, 0) AS is_system
+            FROM super_admins sa
+            LEFT JOIN super_admin_roles r ON sa.role_id = r.id
+            WHERE sa.id = ?
+        `, [targetId]);
+        if (rows.length === 0) return res.status(404).json({ error: 'User not found.' });
+        const target = rows[0];
+
+        if (target.is_system && !req.superAdmin.is_system) {
+            return res.status(403).json({ error: 'Only a System Super Admin can delete a System Super Admin user.' });
         }
+        if (target.is_system && target.status === 'active') {
+            const activeSysAdmins = await countActiveSystemSuperAdmins();
+            if (activeSysAdmins <= 1) {
+                return res.status(400).json({ error: 'Cannot delete the last active System Super Admin account.' });
+            }
+        }
+
         await masterPool.query('DELETE FROM super_admins WHERE id = ?', [targetId]);
+        await recordSuperAudit(req, {
+            action: 'ADMIN_USER_DELETED',
+            target: target.username,
+            details: `Deleted portal operator '${target.username}'`,
+            severity: 'warning'
+        });
         return res.json({ success: true, message: 'User deleted successfully.' });
     } catch (err) {
         return res.status(500).json({ error: err.message });
@@ -1047,11 +1442,30 @@ router.post('/admin/roles', verifySuperAdmin, requireSuperPerm('roles', 'add'), 
         if (dup.length > 0) {
             return res.status(400).json({ error: `Role '${name.trim()}' already exists.` });
         }
-        const safePerms = typeof permissions === 'object' && permissions ? permissions : DEFAULT_FULL_PERMISSIONS;
+        const safePerms = (typeof permissions === 'object' && permissions)
+            ? sanitizeRolePermissions(permissions)
+            : DEFAULT_EMPTY_PERMISSIONS;
+
+        if (!req.superAdmin.is_system) {
+            for (const mod of ['users', 'roles']) {
+                for (const act of ['add', 'edit', 'delete']) {
+                    if (safePerms[mod]?.[act] && !req.superAdmin.permissions?.[mod]?.[act]) {
+                        return res.status(403).json({ error: `Cannot grant '${mod}.${act}' privilege beyond your own role.` });
+                    }
+                }
+            }
+        }
+
         const [result] = await masterPool.query(
             'INSERT INTO super_admin_roles (name, description, permissions, is_system) VALUES (?, ?, ?, 0)',
             [name.trim(), description.trim(), JSON.stringify(safePerms)]
         );
+        await recordSuperAudit(req, {
+            action: 'ADMIN_ROLE_SAVED',
+            target: name.trim(),
+            details: `Created custom portal role '${name.trim()}'`,
+            severity: 'info'
+        });
         return res.status(201).json({ success: true, id: result.insertId, message: `Role '${name.trim()}' created.` });
     } catch (err) {
         return res.status(500).json({ error: err.message });
@@ -1069,6 +1483,9 @@ router.put('/admin/roles/:id', verifySuperAdmin, requireSuperPerm('roles', 'edit
         if (rows.length === 0) return res.status(404).json({ error: 'Role not found.' });
 
         const existing = rows[0];
+        if (existing.is_system) {
+            return res.status(403).json({ error: 'The built-in System Super Admin role is protected and cannot be modified.' });
+        }
         if (!name || !name.trim()) {
             return res.status(400).json({ error: 'Role name is required.' });
         }
@@ -1077,15 +1494,31 @@ router.put('/admin/roles/:id', verifySuperAdmin, requireSuperPerm('roles', 'edit
             return res.status(400).json({ error: `Role '${name.trim()}' already exists.` });
         }
 
-        const finalPerms = existing.is_system
-            ? DEFAULT_FULL_PERMISSIONS
-            : (typeof permissions === 'object' && permissions ? permissions : parseRolePermissions(existing.permissions));
+        const finalPerms = (typeof permissions === 'object' && permissions)
+            ? sanitizeRolePermissions(permissions)
+            : sanitizeRolePermissions(parseRolePermissions(existing.permissions));
+
+        if (!req.superAdmin.is_system) {
+            for (const mod of ['users', 'roles']) {
+                for (const act of ['add', 'edit', 'delete']) {
+                    if (finalPerms[mod]?.[act] && !req.superAdmin.permissions?.[mod]?.[act]) {
+                        return res.status(403).json({ error: `Cannot grant '${mod}.${act}' privilege beyond your own role.` });
+                    }
+                }
+            }
+        }
 
         await masterPool.query(
             'UPDATE super_admin_roles SET name = ?, description = ?, permissions = ? WHERE id = ?',
-            [existing.is_system ? existing.name : name.trim(), description.trim(), JSON.stringify(finalPerms), roleId]
+            [name.trim(), description.trim(), JSON.stringify(finalPerms), roleId]
         );
-        return res.json({ success: true, message: `Role '${existing.is_system ? existing.name : name.trim()}' updated.` });
+        await recordSuperAudit(req, {
+            action: 'ADMIN_ROLE_SAVED',
+            target: name.trim(),
+            details: `Updated portal role '${name.trim()}'`,
+            severity: 'info'
+        });
+        return res.json({ success: true, message: `Role '${name.trim()}' updated.` });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
@@ -1100,14 +1533,50 @@ router.delete('/admin/roles/:id', verifySuperAdmin, requireSuperPerm('roles', 'd
         const [rows] = await masterPool.query('SELECT * FROM super_admin_roles WHERE id = ?', [roleId]);
         if (rows.length === 0) return res.status(404).json({ error: 'Role not found.' });
         if (rows[0].is_system) {
-            return res.status(400).json({ error: 'The built-in Super Admin system role cannot be deleted.' });
+            return res.status(403).json({ error: 'The built-in System Super Admin role cannot be deleted.' });
         }
         const [[assigned]] = await masterPool.query('SELECT COUNT(*) AS c FROM super_admins WHERE role_id = ?', [roleId]);
         if (assigned.c > 0) {
-            return res.status(400).json({ error: `Cannot delete role '${rows[0].name}' because ${assigned.c} user(s) are assigned to it.` });
+            return res.status(409).json({ error: `Cannot delete role '${rows[0].name}' because ${assigned.c} user(s) are assigned to it.` });
         }
         await masterPool.query('DELETE FROM super_admin_roles WHERE id = ?', [roleId]);
+        await recordSuperAudit(req, {
+            action: 'ADMIN_ROLE_DELETED',
+            target: rows[0].name,
+            details: `Deleted portal role '${rows[0].name}'`,
+            severity: 'warning'
+        });
         return res.json({ success: true, message: `Role '${rows[0].name}' deleted.` });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// =============================================================================
+// SUPER ADMIN AUDIT LOGS (Append-Only)
+// =============================================================================
+router.get('/admin/audit-logs', verifySuperAdmin, requireSuperPerm('audit', 'view'), async (req, res) => {
+    try {
+        await ensureSuperAdminAuditTable();
+        const { severity, search, limit } = req.query;
+        const safeLimit = Math.min(250, Math.max(1, parseInt(limit || '150', 10) || 150));
+
+        let sql = 'SELECT * FROM super_admin_audit_logs WHERE 1=1';
+        const params = [];
+        if (severity && ['info', 'warning', 'critical'].includes(String(severity).toLowerCase())) {
+            sql += ' AND severity = ?';
+            params.push(String(severity).toLowerCase());
+        }
+        if (search && String(search).trim()) {
+            const q = `%${String(search).trim()}%`;
+            sql += ' AND (actor_username LIKE ? OR action LIKE ? OR target LIKE ? OR details LIKE ?)';
+            params.push(q, q, q, q);
+        }
+        sql += ' ORDER BY created_at DESC, id DESC LIMIT ?';
+        params.push(safeLimit);
+
+        const [logs] = await masterPool.query(sql, params);
+        return res.json({ logs });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
@@ -1118,25 +1587,25 @@ router.delete('/admin/roles/:id', verifySuperAdmin, requireSuperPerm('roles', 'd
 // =============================================================================
 
 /**
- * GET /api/saas/admin/settings
+ * GET /api/saas/admin/settings (NEVER returns plaintext telegram_bot_token)
  */
 router.get('/admin/settings', verifySuperAdmin, requireSuperPerm('settings', 'view'), async (req, res) => {
     try {
+        await ensureSuperAdminAuditTable();
         const [rows] = await masterPool.query('SELECT * FROM super_admin_settings WHERE id = 1 LIMIT 1');
-        const cfg = rows[0] || {
-            telegram_bot_token: '',
-            telegram_chat_id: '',
-            notify_on_new_app_request: 1,
-            notify_on_new_user: 1,
-            notify_on_approve: 1
-        };
+        const cfg = rows[0] || {};
+        const token = String(cfg.telegram_bot_token || '').trim();
         return res.json({
             settings: {
-                telegram_bot_token: cfg.telegram_bot_token || '',
+                has_bot_token: Boolean(token),
+                telegram_bot_token_masked: maskBotToken(token),
+                bot_username: cfg.bot_username || '',
                 telegram_chat_id: cfg.telegram_chat_id || '',
-                notify_on_new_app_request: !!cfg.notify_on_new_app_request,
-                notify_on_new_user: !!cfg.notify_on_new_user,
-                notify_on_approve: !!cfg.notify_on_approve
+                notify_on_new_app_request: cfg.notify_on_new_app_request !== 0,
+                notify_on_new_user: cfg.notify_on_new_user !== 0,
+                notify_on_approve: cfg.notify_on_approve !== 0,
+                notify_on_expiring_license: cfg.notify_on_expiring_license !== 0,
+                last_tested_at: cfg.last_tested_at || null
             }
         });
     } catch (err) {
@@ -1145,108 +1614,133 @@ router.get('/admin/settings', verifySuperAdmin, requireSuperPerm('settings', 'vi
 });
 
 /**
- * PUT /api/saas/admin/settings
+ * PUT /api/saas/admin/settings (Preserves existing token when blank; clears only if clear_bot_token: true)
  */
 router.put('/admin/settings', verifySuperAdmin, requireSuperPerm('settings', 'edit'), async (req, res) => {
     try {
+        await ensureSuperAdminAuditTable();
         const {
             telegram_bot_token = '',
+            clear_bot_token = false,
             telegram_chat_id = '',
             notify_on_new_app_request = true,
             notify_on_new_user = true,
-            notify_on_approve = true
-        } = req.body;
+            notify_on_approve = true,
+            notify_on_expiring_license = true
+        } = req.body || {};
+
+        const [existingRows] = await masterPool.query('SELECT telegram_bot_token, bot_username FROM super_admin_settings WHERE id = 1 LIMIT 1');
+        const existingToken = existingRows.length ? String(existingRows[0].telegram_bot_token || '').trim() : '';
+        const nextToken = clear_bot_token === true
+            ? ''
+            : (String(telegram_bot_token || '').trim() || existingToken);
 
         await masterPool.query(`
-            INSERT INTO super_admin_settings (id, telegram_bot_token, telegram_chat_id, notify_on_new_app_request, notify_on_new_user, notify_on_approve)
-            VALUES (1, ?, ?, ?, ?, ?)
+            INSERT INTO super_admin_settings (id, telegram_bot_token, telegram_chat_id, notify_on_new_app_request, notify_on_new_user, notify_on_approve, notify_on_expiring_license)
+            VALUES (1, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
                 telegram_bot_token = VALUES(telegram_bot_token),
                 telegram_chat_id = VALUES(telegram_chat_id),
                 notify_on_new_app_request = VALUES(notify_on_new_app_request),
                 notify_on_new_user = VALUES(notify_on_new_user),
-                notify_on_approve = VALUES(notify_on_approve)
+                notify_on_approve = VALUES(notify_on_approve),
+                notify_on_expiring_license = VALUES(notify_on_expiring_license)
         `, [
-            String(telegram_bot_token).trim(),
-            String(telegram_chat_id).trim(),
+            nextToken,
+            String(telegram_chat_id || '').trim(),
             notify_on_new_app_request ? 1 : 0,
             notify_on_new_user ? 1 : 0,
-            notify_on_approve ? 1 : 0
+            notify_on_approve ? 1 : 0,
+            notify_on_expiring_license ? 1 : 0
         ]);
 
-        return res.json({ success: true, message: 'SuperAdmin Telegram settings saved successfully!' });
+        await recordSuperAudit(req, {
+            action: 'TELEGRAM_UPDATED',
+            target: 'super_admin_settings',
+            details: clear_bot_token ? 'Cleared Telegram bot token' : 'Updated Telegram notification settings',
+            severity: 'info'
+        });
+
+        return res.json({
+            success: true,
+            has_bot_token: Boolean(nextToken),
+            telegram_bot_token_masked: maskBotToken(nextToken),
+            message: 'SuperAdmin Telegram settings saved successfully!'
+        });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
 });
 
 /**
- * POST /api/saas/admin/settings/detect-telegram-chats
- * Calls Telegram Bot API getUpdates to detect recent senders & Chat IDs (just like Nine BMG)
+ * POST /api/saas/admin/settings/detect-telegram-chats (Non-destructive: checks getWebhookInfo first!)
  */
 router.post('/admin/settings/detect-telegram-chats', verifySuperAdmin, requireSuperPerm('settings', 'edit'), async (req, res) => {
     try {
+        await ensureSuperAdminAuditTable();
         let botToken = (req.body?.telegram_bot_token || '').trim();
-        const forceDropWebhook = !!req.body?.forceDropWebhook;
+        const forceClearWebhook = !!(req.body?.forceClearWebhook || req.body?.forceDropWebhook);
 
         if (!botToken) {
             const [rows] = await masterPool.query('SELECT telegram_bot_token FROM super_admin_settings WHERE id = 1 LIMIT 1');
             if (rows.length) botToken = (rows[0].telegram_bot_token || '').trim();
         }
         if (!botToken) {
-            return res.status(400).json({ error: 'Please enter your Telegram Bot Token first.' });
+            return res.status(400).json({ error: 'Please enter or save your Telegram Bot Token first.' });
         }
 
-        if (forceDropWebhook) {
-            try {
+        // Check active webhook first — NEVER silently delete production webhooks
+        try {
+            const whRes = await axios.get(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, { timeout: 8000 });
+            const activeUrl = whRes.data?.result?.url || '';
+            if (activeUrl && !forceClearWebhook) {
+                return res.status(409).json({
+                    error: `An active webhook (${activeUrl}) is configured on this bot. Chat detection via getUpdates requires clearing it, which would pause webhook delivery. Pass forceClearWebhook only if you intend to switch to polling.`,
+                    activeWebhookUrl: activeUrl,
+                    canForceDrop: true
+                });
+            }
+            if (activeUrl && forceClearWebhook) {
                 await axios.post(`https://api.telegram.org/bot${botToken}/deleteWebhook`, { drop_pending_updates: false }, { timeout: 8000 });
-            } catch (_) {}
+            }
+        } catch (whErr) {
+            // Continue to getMe which will report invalid token clearly
         }
 
         let botInfo = null;
         try {
             const meRes = await axios.get(`https://api.telegram.org/bot${botToken}/getMe`, { timeout: 8000 });
             botInfo = meRes.data?.result || null;
+            if (botInfo?.username) {
+                await masterPool.query('UPDATE super_admin_settings SET bot_username = ? WHERE id = 1', [botInfo.username]).catch(() => {});
+            }
         } catch (meErr) {
             return res.status(400).json({ error: `Invalid Bot Token: ${meErr.response?.data?.description || meErr.message}` });
         }
 
-        let updatesRes;
-        try {
-            updatesRes = await axios.get(`https://api.telegram.org/bot${botToken}/getUpdates`, {
-                params: { limit: 100 },
-                timeout: 10000
-            });
-        } catch (updErr) {
-            const desc = updErr.response?.data?.description || updErr.message;
-            if (/webhook/i.test(desc)) {
-                return res.status(409).json({
-                    error: 'This bot currently has an active webhook. Click "Sync Directly" to clear the webhook and detect recent Chat IDs.',
-                    canForceDrop: true
-                });
-            }
-            return res.status(400).json({ error: `Telegram API error: ${desc}` });
-        }
+        const updatesRes = await axios.get(`https://api.telegram.org/bot${botToken}/getUpdates`, {
+            params: { limit: 100 },
+            timeout: 10000
+        });
 
         const updates = Array.isArray(updatesRes.data?.result) ? updatesRes.data.result : [];
         const chatMap = new Map();
 
         for (const u of updates) {
-            const msg = u.message || u.edited_message || u.channel_post || u.my_chat_member?.chat ? (u.message || u.edited_message || u.channel_post) : null;
+            const msg = u.message || u.edited_message || u.channel_post || null;
             const chat = msg?.chat || u.my_chat_member?.chat || u.callback_query?.message?.chat;
             if (!chat || chat.id === undefined) continue;
             const idStr = String(chat.id);
             const ts = (msg?.date || u.my_chat_member?.date || Math.floor(Date.now() / 1000)) * 1000;
+            const label = chat.title || [chat.first_name || msg?.from?.first_name, chat.last_name || msg?.from?.last_name].filter(Boolean).join(' ') || chat.username || idStr;
             const existing = chatMap.get(idStr);
             if (!existing || ts >= existing.date) {
                 chatMap.set(idStr, {
                     chatId: idStr,
+                    label,
                     type: chat.type || 'private',
-                    firstName: chat.first_name || msg?.from?.first_name || '',
-                    lastName: chat.last_name || msg?.from?.last_name || '',
                     username: chat.username || msg?.from?.username || '',
-                    title: chat.title || '',
-                    text: msg?.text || msg?.caption || (u.my_chat_member ? 'Bot added to chat' : '(message)'),
+                    lastMessage: msg?.text || msg?.caption || (u.my_chat_member ? 'Bot added to chat' : '(message)'),
                     date: ts
                 });
             }
@@ -1260,7 +1754,7 @@ router.post('/admin/settings/detect-telegram-chats', verifySuperAdmin, requireSu
             chats
         });
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        return res.status(400).json({ error: err.response?.data?.description || err.message });
     }
 });
 
@@ -1303,6 +1797,8 @@ router.post('/admin/settings/test-telegram', verifySuperAdmin, requireSuperPerm(
             const firstErr = failed[0]?.reason?.response?.data?.description || failed[0]?.reason?.message || 'Failed to send';
             return res.status(400).json({ error: `Telegram error: ${firstErr}` });
         }
+
+        await masterPool.query('UPDATE super_admin_settings SET last_tested_at = NOW() WHERE id = 1').catch(() => {});
 
         return res.json({
             success: true,

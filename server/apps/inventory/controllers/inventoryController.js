@@ -1,6 +1,56 @@
 const db = require('../config/db');
 const { ensureSchemaMigrated } = require('../helpers/schemaMigrationHelper');
 
+const MAX_ITEM_IMAGE_BYTES = 500 * 1024; // 500 KB strict limit
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+function validateItemImage(image) {
+    if (image === undefined || image === null || image === '') return null;
+    if (typeof image !== 'string') {
+        return 'Invalid image format. Only PNG, JPEG, and WebP images up to 500 KB are allowed.';
+    }
+    const match = image.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    if (!match) {
+        if (image.length < 500 && !image.startsWith('data:')) return null;
+        return 'Unsupported image format. Please upload PNG, JPEG, or WebP.';
+    }
+    const mime = match[1].toLowerCase();
+    if (!ALLOWED_IMAGE_MIMES.has(mime)) {
+        return `Unsupported image type (${mime}). Only PNG, JPEG, and WebP are allowed.`;
+    }
+    const base64Body = match[2].replace(/\s/g, '');
+    const padding = base64Body.endsWith('==') ? 2 : base64Body.endsWith('=') ? 1 : 0;
+    const byteLength = Math.floor((base64Body.length * 3) / 4) - padding;
+    if (byteLength > MAX_ITEM_IMAGE_BYTES) {
+        const kb = (byteLength / 1024).toFixed(1);
+        return `Image is too large (${kb} KB). Maximum allowed size is 500 KB.`;
+    }
+    return null;
+}
+
+async function nextAtomicId(connection, table, prefix) {
+    const conn = connection || db;
+    await conn.query('INSERT IGNORE INTO id_sequences (prefix, last_val) VALUES (?, 0)', [prefix]);
+    const [[seqRow]] = await conn.query('SELECT last_val FROM id_sequences WHERE prefix = ? FOR UPDATE', [prefix]);
+    const [maxRows] = await conn.query(
+        `SELECT MAX(CAST(SUBSTRING(id, ?) AS UNSIGNED)) AS maxId FROM \`${table}\``,
+        [prefix.length + 1]
+    );
+    const currentMax = Math.max(Number(seqRow?.last_val || 0), Number(maxRows?.[0]?.maxId || 0));
+    const nextVal = currentMax + 1;
+    await conn.query('UPDATE id_sequences SET last_val = ? WHERE prefix = ?', [nextVal, prefix]);
+    return `${prefix}${nextVal}`;
+}
+
+async function guardLookupDelete(res, column, id, label) {
+    const [[cnt]] = await db.query(`SELECT COUNT(*) AS c FROM items WHERE \`${column}\` = ?`, [id]);
+    if (Number(cnt?.c || 0) > 0) {
+        res.status(409).json({ error: `Cannot delete this ${label} because it is currently linked to ${cnt.c} item(s).` });
+        return true;
+    }
+    return false;
+}
+
 // --- CATEGORIES ---
 exports.getCategories = async (req, res) => {
     try { const [rows] = await db.query('SELECT * FROM categories'); res.json(rows); } catch (e) { res.status(500).json({ error: e.message }); }
@@ -24,7 +74,11 @@ exports.updateCategory = async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteCategory = async (req, res) => {
-    try { await db.query('DELETE FROM categories WHERE id=?', [req.params.id]); res.json({ message: 'Category deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        if (await guardLookupDelete(res, 'categoryId', req.params.id, 'category')) return;
+        await db.query('DELETE FROM categories WHERE id=?', [req.params.id]);
+        res.json({ message: 'Category deleted successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 
 // Item Types
@@ -38,7 +92,11 @@ exports.updateItemType = async (req, res) => {
     try { await db.query('UPDATE itemtypes SET name=? WHERE id=?', [req.body.name, req.params.id]); res.json({ message: 'Item Type updated successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteItemType = async (req, res) => {
-    try { await db.query('DELETE FROM itemtypes WHERE id=?', [req.params.id]); res.json({ message: 'Item Type deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        if (await guardLookupDelete(res, 'itemTypeId', req.params.id, 'item type')) return;
+        await db.query('DELETE FROM itemtypes WHERE id=?', [req.params.id]);
+        res.json({ message: 'Item Type deleted successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 
 exports.createItemTypesBulk = async (req, res) => {
@@ -109,7 +167,11 @@ exports.updateModel = async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteModel = async (req, res) => {
-    try { await db.query('DELETE FROM models WHERE id=?', [req.params.id]); res.json({ message: 'Model deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        if (await guardLookupDelete(res, 'modelId', req.params.id, 'model')) return;
+        await db.query('DELETE FROM models WHERE id=?', [req.params.id]);
+        res.json({ message: 'Model deleted successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.createModelsBulk = async (req, res) => {
     let connection;
@@ -157,7 +219,11 @@ exports.updateCode = async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteCode = async (req, res) => {
-    try { await db.query('DELETE FROM codes WHERE id=?', [req.params.id]); res.json({ message: 'Code deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        if (await guardLookupDelete(res, 'codeId', req.params.id, 'code')) return;
+        await db.query('DELETE FROM codes WHERE id=?', [req.params.id]);
+        res.json({ message: 'Code deleted successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 
 exports.createCodesBulk = async (req, res) => {
@@ -206,7 +272,11 @@ exports.updateSize = async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteSize = async (req, res) => {
-    try { await db.query('DELETE FROM sizes WHERE id=?', [req.params.id]); res.json({ message: 'Size deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        if (await guardLookupDelete(res, 'sizeId', req.params.id, 'size')) return;
+        await db.query('DELETE FROM sizes WHERE id=?', [req.params.id]);
+        res.json({ message: 'Size deleted successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 
 exports.createSizesBulk = async (req, res) => {
@@ -253,7 +323,11 @@ exports.updateUnit = async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteUnit = async (req, res) => {
-    try { await db.query('DELETE FROM units WHERE unitId=?', [req.params.id]); res.json({ message: 'Unit deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        if (await guardLookupDelete(res, 'unitId', req.params.id, 'unit')) return;
+        await db.query('DELETE FROM units WHERE unitId=?', [req.params.id]);
+        res.json({ message: 'Unit deleted successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.createUnitsBulk = async (req, res) => {
     let connection;
@@ -280,16 +354,51 @@ exports.createUnitsBulk = async (req, res) => {
 
 // --- WAREHOUSES ---
 exports.getWarehouses = async (req, res) => {
-    try { const [rows] = await db.query('SELECT * FROM warehouses'); res.json(rows); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        await ensureSchemaMigrated();
+        const [rows] = await db.query(`
+            SELECT w.*,
+                COALESCE((SELECT COUNT(*) FROM warehouse_stock ws WHERE ws.warehouseId = w.id AND ws.onHand > 0), 0) as skuCount,
+                COALESCE((SELECT SUM(ws.onHand) FROM warehouse_stock ws WHERE ws.warehouseId = w.id), 0) as totalUnits,
+                COALESCE((SELECT SUM(ws.onHand * COALESCE(NULLIF(i.cost, 0), i.price, 0)) FROM warehouse_stock ws JOIN items i ON ws.itemId = i.id WHERE ws.warehouseId = w.id), 0) as stockValue,
+                EXISTS(SELECT 1 FROM bincards b WHERE b.warehouseId = w.id) as hasHistory
+            FROM warehouses w
+            ORDER BY w.name ASC
+        `);
+        res.json(rows.map(r => ({ ...r, hasHistory: r.hasHistory === 1 || r.hasHistory === true })));
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.createWarehouse = async (req, res) => {
-    try { await db.query('INSERT INTO warehouses (name, location) VALUES (?, ?)', [req.body.name, req.body.location]); res.status(201).json({ message: 'Warehouse created successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        await ensureSchemaMigrated();
+        const { name, location, manager, phone } = req.body;
+        if (!name || !String(name).trim()) return res.status(400).json({ error: 'Warehouse name is required' });
+        const [result] = await db.query('INSERT INTO warehouses (name, location, manager, phone) VALUES (?, ?, ?, ?)', [name.trim(), location || null, manager || null, phone || null]);
+        res.status(201).json({ id: result.insertId, message: 'Warehouse created successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.updateWarehouse = async (req, res) => {
-    try { await db.query('UPDATE warehouses SET name=?, location=? WHERE id=?', [req.body.name, req.body.location, req.params.id]); res.json({ message: 'Warehouse updated successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        await ensureSchemaMigrated();
+        const { name, location, manager, phone } = req.body;
+        await db.query('UPDATE warehouses SET name=?, location=?, manager=?, phone=? WHERE id=?', [name, location || null, manager || null, phone || null, req.params.id]);
+        res.json({ message: 'Warehouse updated successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteWarehouse = async (req, res) => {
-    try { await db.query('DELETE FROM warehouses WHERE id=?', [req.params.id]); res.json({ message: 'Warehouse deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        const [[stock]] = await db.query('SELECT COALESCE(SUM(onHand), 0) AS total FROM warehouse_stock WHERE warehouseId = ?', [req.params.id]);
+        if (parseFloat(stock?.total || 0) > 0) {
+            return res.status(409).json({ error: 'Cannot delete warehouse because it still holds on-hand stock.' });
+        }
+        const [[hist]] = await db.query('SELECT COUNT(*) AS c FROM bincards WHERE warehouseId = ?', [req.params.id]);
+        if (Number(hist?.c || 0) > 0) {
+            return res.status(409).json({ error: 'Cannot delete warehouse because it has immutable Bincard movement history.' });
+        }
+        await db.query('DELETE FROM warehouse_stock WHERE warehouseId = ?', [req.params.id]);
+        await db.query('DELETE FROM warehouses WHERE id=?', [req.params.id]);
+        res.json({ message: 'Warehouse deleted successfully' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 
 // --- TAXES ---
@@ -303,7 +412,11 @@ exports.updateTax = async (req, res) => {
     try { const { name, amount } = req.body; await db.query('UPDATE taxes SET name=?, amount=? WHERE id=?', [name, amount || 0, req.params.id]); res.json({ message: 'Tax updated' }); } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.deleteTax = async (req, res) => {
-    try { await db.query('DELETE FROM taxes WHERE id=?', [req.params.id]); res.json({ message: 'Tax deleted' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+        if (await guardLookupDelete(res, 'taxId', req.params.id, 'tax class')) return;
+        await db.query('DELETE FROM taxes WHERE id=?', [req.params.id]);
+        res.json({ message: 'Tax deleted' });
+    } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.createTaxesBulk = async (req, res) => {
     let connection;
@@ -327,83 +440,250 @@ exports.createTaxesBulk = async (req, res) => {
 
 // --- ITEMS ---
 exports.getItems = async (req, res) => {
-    try { 
+    try {
         await ensureSchemaMigrated();
         const [rows] = await db.query(`
-            SELECT i.*, it.name as itemType, c.name as categoryName, m.name as modelName, u.name as unitName, t.name as taxName, t.amount as taxAmount, sz.name as sizeName, cd.name as codeName, COALESCE(q.available, 0) as qtyAvailable
-            FROM items i 
+            SELECT i.*,
+                it.name as itemType,
+                c.name as categoryName,
+                m.name as modelName,
+                u.name as unitName,
+                u.unitCode as unitCode,
+                t.name as taxName,
+                t.amount as taxAmount,
+                sz.name as sizeName,
+                cd.name as codeName,
+                COALESCE(q.onHand, 0) as qtyOnHand,
+                COALESCE(q.committed, 0) as qtyCommitted,
+                COALESCE(q.available, 0) as qtyAvailable,
+                COALESCE(NULLIF(i.cost, 0), pc.avgCost, 0) as effectiveCost,
+                (bc.itemId IS NOT NULL OR si.ItemId IS NOT NULL OR pc.ItemId IS NOT NULL OR bb.itemId IS NOT NULL) as hasHistory
+            FROM items i
             LEFT JOIN itemtypes it ON i.itemTypeId = it.id
-            LEFT JOIN categories c ON i.categoryId = c.id 
-            LEFT JOIN models m ON i.modelId = m.id 
+            LEFT JOIN categories c ON i.categoryId = c.id
+            LEFT JOIN models m ON i.modelId = m.id
             LEFT JOIN units u ON i.unitId = u.unitId
             LEFT JOIN sizes sz ON i.sizeId = sz.id
             LEFT JOIN codes cd ON i.codeId = cd.id
             LEFT JOIN taxes t ON i.taxId = t.id
             LEFT JOIN quantities q ON i.id = q.itemsId
-        `); 
-        // Ensure isService is explicitly a boolean for the frontend
+            LEFT JOIN (
+                SELECT ItemId, AVG(CASE WHEN Price > 0 THEN Price ELSE NULL END) as avgCost
+                FROM purchaseitem
+                GROUP BY ItemId
+            ) pc ON pc.ItemId = i.id
+            LEFT JOIN (SELECT DISTINCT itemId FROM bincards) bc ON bc.itemId = i.id
+            LEFT JOIN (SELECT DISTINCT ItemId FROM salesitem) si ON si.ItemId = i.id
+            LEFT JOIN (SELECT DISTINCT itemId FROM beginning_balances) bb ON bb.itemId = i.id
+            ORDER BY CAST(SUBSTRING(i.id, 5) AS UNSIGNED) DESC, i.id DESC
+        `);
         const items = rows.map(r => ({
             ...r,
-            isService: r.isService === 1 || r.isService === true
+            isService: r.isService === 1 || r.isService === true,
+            hasHistory: r.hasHistory === 1 || r.hasHistory === true
         }));
-        res.json(items); 
+        res.json(items);
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
+
 exports.createItem = async (req, res) => {
-    try { 
-        const { description, unitId, price, categoryId, modelId, taxId, isService, itemTypeId, image, sizeId, codeId } = req.body;
-        
-        if (!unitId || !categoryId || !modelId || !taxId || !codeId) {
-            return res.status(400).json({ error: 'Unit, Category, Model, Tax, and Code are required fields for items.' });
+    let connection;
+    try {
+        await ensureSchemaMigrated();
+        const {
+            description, unitId, price, cost, categoryId, modelId, taxId,
+            isService, itemTypeId, image, sizeId, codeId, lowStockAlertQuantity
+        } = req.body;
+
+        const cleanIsService = (isService === true || isService === 1 || String(isService).toLowerCase() === 'true') ? 1 : 0;
+
+        if (!description || !String(description).trim()) {
+            return res.status(400).json({ error: 'Item description is required.' });
+        }
+        if (!unitId || !categoryId || !taxId) {
+            return res.status(400).json({ error: 'Unit, Category, and Tax are required fields.' });
+        }
+        if (!cleanIsService && (!modelId || !codeId)) {
+            return res.status(400).json({ error: 'Model and Code/SKU are required for stockable products.' });
         }
 
-        console.log('DEBUG: createItem body:', req.body);
-        const [rows] = await db.query('SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) as maxId FROM items');
-        const nextId = `ITM-${(rows[0].maxId || 0) + 1}`;
-        
-        const cleanIsService = (isService === true || isService === 1 || String(isService).toLowerCase() === 'true') ? 1 : 0;
-        
-        await db.query('INSERT INTO items (id, description, unitId, price, categoryId, modelId, taxId, isService, itemTypeId, image, sizeId, codeId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', 
-            [nextId, description, unitId || null, price || 0, categoryId || null, modelId || null, taxId || null, cleanIsService, itemTypeId || null, image || null, sizeId || null, codeId || null]
-        ); 
-        
-        // Ensure non-service items have a quantities record
+        const imgErr = validateItemImage(image);
+        if (imgErr) return res.status(400).json({ error: imgErr });
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const nextId = await nextAtomicId(connection, 'items', 'ITM-');
+        const alertQty = cleanIsService ? 0 : (parseFloat(lowStockAlertQuantity) || 0);
+        const cleanCost = parseFloat(cost) || 0;
+
+        await connection.query(
+            'INSERT INTO items (id, description, unitId, price, cost, categoryId, modelId, taxId, isService, lowStockAlertQuantity, itemTypeId, image, sizeId, codeId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                nextId,
+                String(description).trim(),
+                unitId || null,
+                parseFloat(price) || 0,
+                cleanCost,
+                categoryId || null,
+                cleanIsService ? (modelId || null) : (modelId || null),
+                taxId || null,
+                cleanIsService,
+                alertQty,
+                itemTypeId || null,
+                image || null,
+                cleanIsService ? null : (sizeId || null),
+                cleanIsService ? (codeId || null) : (codeId || null)
+            ]
+        );
+
         if (!cleanIsService) {
-            await db.query('INSERT INTO quantities (itemsId, onHand, committed, available) VALUES (?, 0, 0, 0)', [nextId]);
+            await connection.query('INSERT INTO quantities (itemsId, onHand, committed, available) VALUES (?, 0, 0, 0)', [nextId]);
         }
 
-        res.status(201).json({ message: 'Item created successfully', id: nextId }); 
-    } catch (e) { res.status(500).json({ error: e.message }); }
-};
-exports.updateItem = async (req, res) => {
-    try { 
-        const { description, unitId, price, categoryId, modelId, taxId, isService, itemTypeId, image, sizeId, codeId } = req.body;
-        
-        if (!unitId || !categoryId || !modelId || !taxId || !codeId) {
-            return res.status(400).json({ error: 'Unit, Category, Model, Tax, and Code are required fields for items.' });
-        }
-
-        const cleanIsService = (isService === true || isService === 1 || String(isService).toLowerCase() === 'true') ? 1 : 0;
-        
-        let query = 'UPDATE items SET description=?, unitId=?, price=?, categoryId=?, modelId=?, taxId=?, isService=?, itemTypeId=?, sizeId=?, codeId=?';
-        let params = [description, unitId || null, price || 0, categoryId || null, modelId || null, taxId || null, cleanIsService, itemTypeId || null, sizeId || null, codeId || null];
-        
-        if (image !== undefined) {
-            query += ', image=?';
-            params.push(image);
-        }
-        
-        query += ' WHERE id=?';
-        params.push(req.params.id);
-        
-        await db.query(query, params); 
-        res.json({ message: 'Item updated successfully' }); 
-    } catch (e) { 
-        res.status(500).json({ error: e.message }); 
+        await connection.commit();
+        res.status(201).json({ message: 'Item created successfully', id: nextId });
+    } catch (e) {
+        if (connection) await connection.rollback();
+        res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
     }
 };
+
+exports.updateItem = async (req, res) => {
+    let connection;
+    try {
+        await ensureSchemaMigrated();
+        const itemId = req.params.id;
+        const {
+            description, unitId, price, cost, categoryId, modelId, taxId,
+            isService, itemTypeId, image, sizeId, codeId, lowStockAlertQuantity
+        } = req.body;
+
+        const cleanIsService = (isService === true || isService === 1 || String(isService).toLowerCase() === 'true') ? 1 : 0;
+
+        if (!description || !String(description).trim()) {
+            return res.status(400).json({ error: 'Item description is required.' });
+        }
+        if (!unitId || !categoryId || !taxId) {
+            return res.status(400).json({ error: 'Unit, Category, and Tax are required fields.' });
+        }
+        if (!cleanIsService && (!modelId || !codeId)) {
+            return res.status(400).json({ error: 'Model and Code/SKU are required for stockable products.' });
+        }
+
+        if (image !== undefined) {
+            const imgErr = validateItemImage(image);
+            if (imgErr) return res.status(400).json({ error: imgErr });
+        }
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [[existingItem]] = await connection.query('SELECT isService FROM items WHERE id = ? FOR UPDATE', [itemId]);
+        if (!existingItem) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'Item not found.' });
+        }
+
+        const wasService = existingItem.isService === 1 || existingItem.isService === true;
+        if (!wasService && cleanIsService) {
+            const [[q]] = await connection.query('SELECT onHand, committed FROM quantities WHERE itemsId = ? FOR UPDATE', [itemId]);
+            if (q && (parseFloat(q.onHand || 0) > 0 || parseFloat(q.committed || 0) > 0)) {
+                await connection.rollback();
+                return res.status(409).json({ error: 'Cannot convert a product with active on-hand or committed stock into a Service item.' });
+            }
+            await connection.query('DELETE FROM quantities WHERE itemsId = ?', [itemId]);
+        } else if (wasService && !cleanIsService) {
+            const [qExists] = await connection.query('SELECT id FROM quantities WHERE itemsId = ?', [itemId]);
+            if (qExists.length === 0) {
+                await connection.query('INSERT INTO quantities (itemsId, onHand, committed, available) VALUES (?, 0, 0, 0)', [itemId]);
+            }
+        }
+
+        const alertQty = cleanIsService ? 0 : (parseFloat(lowStockAlertQuantity) || 0);
+        const cleanCost = parseFloat(cost) || 0;
+
+        let query = 'UPDATE items SET description=?, unitId=?, price=?, cost=?, categoryId=?, modelId=?, taxId=?, isService=?, lowStockAlertQuantity=?, itemTypeId=?, sizeId=?, codeId=?';
+        const params = [
+            String(description).trim(),
+            unitId || null,
+            parseFloat(price) || 0,
+            cleanCost,
+            categoryId || null,
+            modelId || null,
+            taxId || null,
+            cleanIsService,
+            alertQty,
+            itemTypeId || null,
+            cleanIsService ? null : (sizeId || null),
+            codeId || null
+        ];
+
+        if (image !== undefined) {
+            query += ', image=?';
+            params.push(image || null);
+        }
+
+        query += ' WHERE id=?';
+        params.push(itemId);
+
+        await connection.query(query, params);
+        await connection.commit();
+        res.json({ message: 'Item updated successfully' });
+    } catch (e) {
+        if (connection) await connection.rollback();
+        res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
 exports.deleteItem = async (req, res) => {
-    try { await db.query('DELETE FROM items WHERE id=?', [req.params.id]); res.json({ message: 'Item deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    let connection;
+    try {
+        const itemId = req.params.id;
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [[q]] = await connection.query('SELECT onHand, committed FROM quantities WHERE itemsId = ? FOR UPDATE', [itemId]);
+        if (q && (parseFloat(q.onHand || 0) > 0 || parseFloat(q.committed || 0) > 0)) {
+            await connection.rollback();
+            return res.status(409).json({ error: 'Cannot delete item with active on-hand or committed stock.' });
+        }
+
+        const [[ws]] = await connection.query('SELECT COALESCE(SUM(onHand), 0) AS total FROM warehouse_stock WHERE itemId = ?', [itemId]);
+        if (parseFloat(ws?.total || 0) > 0) {
+            await connection.rollback();
+            return res.status(409).json({ error: 'Cannot delete item with remaining warehouse stock.' });
+        }
+
+        const [[hist]] = await connection.query(`
+            SELECT
+                (SELECT COUNT(*) FROM bincards WHERE itemId = ?) AS bcCount,
+                (SELECT COUNT(*) FROM salesitem WHERE ItemId = ?) AS saleCount,
+                (SELECT COUNT(*) FROM purchaseitem WHERE ItemId = ?) AS purCount,
+                (SELECT COUNT(*) FROM beginning_balances WHERE itemId = ?) AS begCount
+        `, [itemId, itemId, itemId, itemId]);
+
+        if ((hist?.bcCount || 0) > 0 || (hist?.saleCount || 0) > 0 || (hist?.purCount || 0) > 0 || (hist?.begCount || 0) > 0) {
+            await connection.rollback();
+            return res.status(409).json({ error: 'Cannot delete item because it has existing Bincard, sales, purchase, or opening stock history.' });
+        }
+
+        await connection.query('DELETE FROM quantities WHERE itemsId = ?', [itemId]);
+        await connection.query('DELETE FROM warehouse_stock WHERE itemId = ?', [itemId]);
+        await connection.query('DELETE FROM items WHERE id = ?', [itemId]);
+
+        await connection.commit();
+        res.json({ message: 'Item deleted successfully' });
+    } catch (e) {
+        if (connection) await connection.rollback();
+        res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
+    }
 };
 exports.createItemsBulk = async (req, res) => {
     let connection;
@@ -537,31 +817,50 @@ exports.updateItemPricesBulk = async (req, res) => {
 exports.getQuantities = async (req, res) => {
     try {
         const [rows] = await db.query(`
-            SELECT q.*, i.description as itemDesc
-            FROM quantities q 
-            LEFT JOIN items i ON q.itemsId = i.id 
+            SELECT q.*,
+                i.description as itemDesc,
+                i.lowStockAlertQuantity,
+                i.isService,
+                c.name as categoryName,
+                cd.name as codeName,
+                u.name as unitName
+            FROM quantities q
+            LEFT JOIN items i ON q.itemsId = i.id
+            LEFT JOIN categories c ON i.categoryId = c.id
+            LEFT JOIN codes cd ON i.codeId = cd.id
+            LEFT JOIN units u ON i.unitId = u.unitId
+            WHERE i.isService IS NULL OR i.isService = 0
+            ORDER BY i.description ASC
         `);
-        res.json(rows);
+
+        const [wsRows] = await db.query(`
+            SELECT ws.itemId, ws.warehouseId, ws.onHand, w.name as warehouseName
+            FROM warehouse_stock ws
+            LEFT JOIN warehouses w ON ws.warehouseId = w.id
+        `);
+
+        const wsByItem = new Map();
+        for (const ws of wsRows) {
+            if (!wsByItem.has(ws.itemId)) wsByItem.set(ws.itemId, {});
+            wsByItem.get(ws.itemId)[ws.warehouseId] = parseFloat(ws.onHand || 0);
+        }
+
+        const enriched = rows.map(r => ({
+            ...r,
+            warehouseStock: wsByItem.get(r.itemsId) || {}
+        }));
+
+        res.json(enriched);
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 exports.createQuantity = async (req, res) => {
-    try { 
-        const { itemsId, onHand, committed, available } = req.body;
-        await db.query('INSERT INTO quantities (itemsId, onHand, committed, available) VALUES (?, ?, ?, ?)', 
-        [itemsId || null, onHand || 0, committed || 0, available || 0]); 
-        res.status(201).json({ message: 'Quantity recorded successfully' }); 
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    return res.status(403).json({ error: 'Direct quantity creation is disabled. Use Beginning Balances, Adjustments, or Bincard transactions.' });
 };
 exports.updateQuantity = async (req, res) => {
-    try { 
-        const { itemsId, onHand, committed, available } = req.body;
-        await db.query('UPDATE quantities SET itemsId=?, onHand=?, committed=?, available=? WHERE id=?', 
-        [itemsId || null, onHand || 0, committed || 0, available || 0, req.params.id]); 
-        res.json({ message: 'Quantity updated successfully' }); 
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    return res.status(403).json({ error: 'Direct quantity edits are disabled. Use Stock Adjustments or Warehouse Transfers so all stock changes are audited.' });
 };
 exports.deleteQuantity = async (req, res) => {
-    try { await db.query('DELETE FROM quantities WHERE id=?', [req.params.id]); res.json({ message: 'Quantity deleted successfully' }); } catch (e) { res.status(500).json({ error: e.message }); }
+    return res.status(403).json({ error: 'Direct quantity deletion is disabled.' });
 };
 
 // --- BEGIN_BALANCES ---
@@ -608,22 +907,64 @@ async function syncBeginningBalancesStock(conn = db) {
 exports.syncBeginningBalancesStock = syncBeginningBalancesStock;
 
 exports.syncBeginBalances = async (req, res) => {
+    let connection;
     try {
-        const count = await syncBeginningBalancesStock(db);
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [missing] = await connection.query(`
+            SELECT bb.id, bb.itemId, bb.quantity, bb.warehouseId, bb.date, i.isService
+            FROM beginning_balances bb
+            LEFT JOIN items i ON bb.itemId = i.id
+            LEFT JOIN bincards b ON b.referenceId = bb.id
+            WHERE b.id IS NULL AND (i.isService IS NULL OR i.isService = 0) AND bb.quantity > 0
+            FOR UPDATE
+        `);
+
+        const [whRows] = await connection.query('SELECT id FROM warehouses LIMIT 1');
+        const defaultWhId = whRows.length > 0 ? whRows[0].id : 1;
+
+        let count = 0;
+        for (const row of missing) {
+            const whId = row.warehouseId || defaultWhId;
+            const qty = parseFloat(row.quantity || 0);
+            if (qty <= 0) continue;
+
+            // Double-check inside lock
+            const [bcCheck] = await connection.query('SELECT id FROM bincards WHERE referenceId = ? LIMIT 1', [row.id]);
+            if (bcCheck.length > 0) continue;
+
+            await connection.query(`
+                INSERT INTO warehouse_stock (itemId, warehouseId, onHand)
+                VALUES (?, ?, ?)
+                ON DUPLICATE KEY UPDATE onHand = onHand + ?
+            `, [row.itemId, whId, qty, qty]);
+
+            await connection.query(
+                'INSERT INTO bincards (itemId, warehouseId, referenceId, quantityIn, quantityOut, date) VALUES (?, ?, ?, ?, 0, ?)',
+                [row.itemId, whId, row.id, qty, row.date || new Date()]
+            );
+            count++;
+        }
+
+        await connection.commit();
         res.json({ message: `Successfully synced ${count} beginning balances to warehouse stock and bincards`, syncedCount: count });
     } catch (e) {
+        if (connection) await connection.rollback();
         res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
     }
 };
 
 exports.getBeginBalances = async (req, res) => {
     try {
-        await syncBeginningBalancesStock(db);
         const [rows] = await db.query(`
             SELECT bb.*, i.description as itemDesc, w.name as warehouseName 
             FROM beginning_balances bb 
             LEFT JOIN items i ON bb.itemId = i.id 
             LEFT JOIN warehouses w ON bb.warehouseId = w.id
+            ORDER BY bb.date DESC, bb.id DESC
         `);
         res.json(rows);
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -635,8 +976,7 @@ exports.createBeginBalance = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [bbRows] = await connection.query('SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) as maxId FROM beginning_balances');
-        const nextId = `BEG-${(bbRows[0].maxId || 0) + 1}`;
+        const nextId = await nextAtomicId(connection, 'beginning_balances', 'BEG-');
         const parsedQty = parseFloat(quantity || 0);
 
         let targetWh = warehouseId || null;
@@ -649,8 +989,7 @@ exports.createBeginBalance = async (req, res) => {
         await connection.query('INSERT INTO beginning_balances (id, itemId, quantity, warehouseId) VALUES (?, ?, ?, ?)', 
         [nextId, itemId || null, parsedQty, targetWh]); 
 
-        const [txRows] = await connection.query('SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) as maxId FROM transactions');
-        const nextTId = `TRA-${(txRows[0].maxId || 0) + 1}`;
+        const nextTId = await nextAtomicId(connection, 'transactions', 'TRA-');
 
         // Log transaction for this Beginning Balance
         await connection.query('INSERT INTO transactions (id, tranIDs, quantity) VALUES (?, ?, ?)', 
@@ -804,6 +1143,7 @@ exports.deleteBeginBalance = async (req, res) => {
                 }
             }
             await connection.query('DELETE FROM bincards WHERE referenceId = ?', [req.params.id]);
+            await connection.query('DELETE FROM transactions WHERE tranIDs = ?', [req.params.id]);
         }
         
         await connection.query('DELETE FROM beginning_balances WHERE id=?', [req.params.id]); 
@@ -925,46 +1265,59 @@ exports.createTransfer = async (req, res) => {
     let connection;
     try {
         const { itemId, fromId, toId, quantity, userId, date } = req.body;
+        const parsedQty = parseFloat(quantity);
+        if (!itemId || !fromId || !toId) {
+            return res.status(400).json({ error: 'Item, source warehouse, and destination warehouse are required.' });
+        }
+        if (String(fromId) === String(toId)) {
+            return res.status(400).json({ error: 'Source and destination warehouses cannot be the same.' });
+        }
+        if (isNaN(parsedQty) || parsedQty <= 0) {
+            return res.status(400).json({ error: 'Transfer quantity must be greater than zero.' });
+        }
+
+        const transferDate = date ? new Date(date) : new Date();
         connection = await db.getConnection();
         await connection.beginTransaction();
 
         const [stockRows] = await connection.query(
-            'SELECT onHand FROM warehouse_stock WHERE itemId = ? AND warehouseId = ?',
+            'SELECT onHand FROM warehouse_stock WHERE itemId = ? AND warehouseId = ? FOR UPDATE',
             [itemId, fromId]
         );
         const currentStock = stockRows.length > 0 ? parseFloat(stockRows[0].onHand) : 0;
-        if (currentStock < quantity) {
+        if (currentStock < parsedQty) {
             const [whInfo] = await connection.query('SELECT name FROM warehouses WHERE id = ?', [fromId]);
             const whName = whInfo.length > 0 ? whInfo[0].name : fromId;
-            throw new Error(`Insufficient stock in source warehouse "${whName}" for item ${itemId}. Available: ${currentStock}, Requested: ${quantity}`);
+            await connection.rollback();
+            return res.status(400).json({ error: `Insufficient stock in source warehouse "${whName}" for item ${itemId}. Available: ${currentStock}, Requested: ${parsedQty}` });
         }
 
-        const [rows] = await connection.query('SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) as maxId FROM warehouse_transfers');
-        const nextId = `WTR-${(rows[0].maxId || 0) + 1}`;
-        
-        await connection.query('INSERT INTO warehouse_transfers (id, date, itemId, fromId, toId, quantity, userId) VALUES (?, ?, ?, ?, ?, ?, ?)', 
-            [nextId, date || new Date(), itemId, fromId, toId, quantity, userId]);
-            
-        // [NEW] Bincard record (Out from Source)
+        const nextId = await nextAtomicId(connection, 'warehouse_transfers', 'WTR-');
+
+        await connection.query('INSERT INTO warehouse_transfers (id, date, itemId, fromId, toId, quantity, userId) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [nextId, transferDate, itemId, fromId, toId, parsedQty, userId || req.user?.id || null]);
+
+        // Bincard record (Out from Source) with explicit date
         await connection.query(
-            'INSERT INTO bincards (itemId, warehouseId, referenceId, quantityOut, userId) VALUES (?, ?, ?, ?, ?)',
-            [itemId, fromId, nextId, quantity, userId]
+            'INSERT INTO bincards (itemId, warehouseId, referenceId, quantityIn, quantityOut, userId, date) VALUES (?, ?, ?, 0, ?, ?, ?)',
+            [itemId, fromId, nextId, parsedQty, userId || req.user?.id || null, transferDate]
         );
-        // [NEW] Bincard record (In to Dest)
+        // Bincard record (In to Destination) with explicit date
         await connection.query(
-            'INSERT INTO bincards (itemId, warehouseId, referenceId, quantityIn, userId) VALUES (?, ?, ?, ?, ?)',
-            [itemId, toId, nextId, quantity, userId]
+            'INSERT INTO bincards (itemId, warehouseId, referenceId, quantityIn, quantityOut, userId, date) VALUES (?, ?, ?, ?, 0, ?, ?)',
+            [itemId, toId, nextId, parsedQty, userId || req.user?.id || null, transferDate]
         );
 
-        // [NEW] Update warehouse_stock
+        // Update warehouse_stock
+        await connection.query(
+            'UPDATE warehouse_stock SET onHand = onHand - ? WHERE itemId = ? AND warehouseId = ?',
+            [parsedQty, itemId, fromId]
+        );
         await connection.query(`
-            UPDATE warehouse_stock SET onHand = onHand - ? WHERE itemId = ? AND warehouseId = ?
-        `, [quantity, itemId, fromId]);
-        await connection.query(`
-            INSERT INTO warehouse_stock (itemId, warehouseId, onHand) 
-            VALUES (?, ?, ?) 
+            INSERT INTO warehouse_stock (itemId, warehouseId, onHand)
+            VALUES (?, ?, ?)
             ON DUPLICATE KEY UPDATE onHand = onHand + ?
-        `, [itemId, toId, quantity, quantity]);
+        `, [itemId, toId, parsedQty, parsedQty]);
 
         await connection.commit();
         res.status(201).json({ message: 'Transfer recorded successfully', id: nextId });
@@ -995,60 +1348,73 @@ exports.createAdjustment = async (req, res) => {
     let connection;
     try {
         const { itemId, warehouseId, adjustmentType, quantity, reason, userId, date, adjustmentDate } = req.body;
+        const parsedQty = parseFloat(quantity);
+        if (!itemId || !warehouseId || !adjustmentType) {
+            return res.status(400).json({ error: 'Item, warehouse, and adjustment type are required.' });
+        }
+        if (isNaN(parsedQty) || parsedQty <= 0) {
+            return res.status(400).json({ error: 'Adjustment quantity must be greater than zero.' });
+        }
+
         const finalDate = date || adjustmentDate || new Date();
         connection = await db.getConnection();
         await connection.beginTransaction();
 
+        const [stockRows] = await connection.query(
+            'SELECT onHand FROM warehouse_stock WHERE itemId = ? AND warehouseId = ? FOR UPDATE',
+            [itemId, warehouseId]
+        );
+        const [qRows] = await connection.query(
+            'SELECT id, onHand, available, committed FROM quantities WHERE itemsId = ? FOR UPDATE',
+            [itemId]
+        );
+
         if (adjustmentType === 'Decrease') {
-            const [stockRows] = await connection.query(
-                'SELECT onHand FROM warehouse_stock WHERE itemId = ? AND warehouseId = ?',
-                [itemId, warehouseId]
-            );
-            const currentStock = stockRows.length > 0 ? parseFloat(stockRows[0].onHand) : 0;
-            if (currentStock < quantity) {
+            const currentStock = stockRows.length > 0 ? parseFloat(stockRows[0].onHand || 0) : 0;
+            if (currentStock < parsedQty) {
                 const [whInfo] = await connection.query('SELECT name FROM warehouses WHERE id = ?', [warehouseId]);
                 const whName = whInfo.length > 0 ? whInfo[0].name : warehouseId;
-                throw new Error(`Cannot decrease stock below zero in warehouse "${whName}" for item ${itemId}. Available: ${currentStock}, Requested Decrease: ${quantity}`);
+                await connection.rollback();
+                return res.status(400).json({ error: `Cannot decrease stock below zero in warehouse "${whName}". On Hand: ${currentStock}, Requested: ${parsedQty}` });
+            }
+            const currentAvail = qRows.length > 0 ? parseFloat(qRows[0].available || 0) : 0;
+            if (currentAvail < parsedQty) {
+                await connection.rollback();
+                return res.status(400).json({ error: `Cannot decrease stock below committed orders. Available (uncommitted): ${currentAvail}, Requested Decrease: ${parsedQty}` });
             }
         }
 
-        const [rows] = await connection.query('SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) as maxId FROM adjustments');
-        const nextId = `ADJ-${(rows[0].maxId || 0) + 1}`;
-        
-        await connection.query('INSERT INTO adjustments (id, date, itemId, warehouseId, adjustmentType, quantity, reason, userId) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', 
-            [nextId, finalDate, itemId, warehouseId, adjustmentType, quantity, reason, userId]);
+        const nextId = await nextAtomicId(connection, 'adjustments', 'ADJ-');
+        const actorId = userId || req.user?.id || null;
 
-        // [NEW] Bincard record
-        const qIn = adjustmentType === 'Increase' ? quantity : 0;
-        const qOut = adjustmentType === 'Decrease' ? quantity : 0;
         await connection.query(
-            'INSERT INTO bincards (itemId, warehouseId, referenceId, quantityIn, quantityOut, userId, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [itemId, warehouseId, nextId, qIn, qOut, userId, finalDate]
+            'INSERT INTO adjustments (id, date, itemId, warehouseId, adjustmentType, quantity, reason, userId) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [nextId, finalDate, itemId, warehouseId, adjustmentType, parsedQty, reason || null, actorId]
         );
 
-        // [NEW] Update warehouse_stock
-        await connection.query(`
-            INSERT INTO warehouse_stock (itemId, warehouseId, onHand) 
-            VALUES (?, ?, ?) 
-            ON DUPLICATE KEY UPDATE onHand = onHand + ?
-        `, [itemId, warehouseId, (adjustmentType === 'Increase' ? quantity : -quantity), (adjustmentType === 'Increase' ? quantity : -quantity)]);
+        const qIn = adjustmentType === 'Increase' ? parsedQty : 0;
+        const qOut = adjustmentType === 'Decrease' ? parsedQty : 0;
+        await connection.query(
+            'INSERT INTO bincards (itemId, warehouseId, referenceId, quantityIn, quantityOut, userId, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [itemId, warehouseId, nextId, qIn, qOut, actorId, finalDate]
+        );
 
-        // Update global quantities
-        const [qRows] = await connection.query('SELECT id, onHand, available FROM quantities WHERE itemsId = ?', [itemId]);
-        const change = adjustmentType === 'Increase' ? parseFloat(quantity) : -parseFloat(quantity);
-        
+        const change = adjustmentType === 'Increase' ? parsedQty : -parsedQty;
+        await connection.query(`
+            INSERT INTO warehouse_stock (itemId, warehouseId, onHand)
+            VALUES (?, ?, ?)
+            ON DUPLICATE KEY UPDATE onHand = onHand + ?
+        `, [itemId, warehouseId, change, change]);
+
         if (qRows.length > 0) {
             const newOnHand = parseFloat(qRows[0].onHand || 0) + change;
             const newAvailable = parseFloat(qRows[0].available || 0) + change;
             await connection.query('UPDATE quantities SET onHand = ?, available = ? WHERE id = ?', [newOnHand, newAvailable, qRows[0].id]);
         } else {
-            // Should not happen for items, but just in case
-            await connection.query('INSERT INTO quantities (itemsId, onHand, available) VALUES (?, ?, ?)', [itemId, change, change]);
+            await connection.query('INSERT INTO quantities (itemsId, onHand, available, committed) VALUES (?, ?, ?, 0)', [itemId, change, change]);
         }
 
-        // Transaction log
-        const [txMax] = await connection.query('SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) as maxId FROM transactions');
-        const nextTId = `TRA-${(txMax[0].maxId || 0) + 1}`;
+        const nextTId = await nextAtomicId(connection, 'transactions', 'TRA-');
         await connection.query('INSERT INTO transactions (id, tranIDs, quantity) VALUES (?, ?, ?)', [nextTId, nextId, change]);
 
         await connection.commit();
@@ -1064,7 +1430,6 @@ exports.createAdjustment = async (req, res) => {
 // --- BINCARDS ---
 exports.getBincards = async (req, res) => {
     try {
-        await syncBeginningBalancesStock(db);
         const [rows] = await db.query(`
             SELECT b.*, i.description as itemDesc, w.name as warehouseName, u.username as userName,
             sld.SalesId as LinkedSalesId
@@ -1137,18 +1502,18 @@ exports.processBincardTransaction = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        // 1. Verify Status
+        // 1. Verify Status with FOR UPDATE lock
         if (type === 'Production') {
-            const [rows] = await connection.query(`SELECT status FROM production_orders WHERE id = ?`, [id]);
+            const [rows] = await connection.query('SELECT status FROM production_orders WHERE id = ? FOR UPDATE', [id]);
             if (rows.length === 0) throw new Error('Production order not found');
             if (rows[0].status !== 'Requested') throw new Error(`Production order is already ${rows[0].status}`);
         } else if (type === 'Finished Product') {
-            const [rows] = await connection.query(`SELECT status, targetItemId, producedQty FROM production_orders WHERE id = ?`, [id]);
+            const [rows] = await connection.query('SELECT status, targetItemId, producedQty FROM production_orders WHERE id = ? FOR UPDATE', [id]);
             if (rows.length === 0) throw new Error('Production order not found');
             if (rows[0].status !== 'Finished') throw new Error(`Production order is currently '${rows[0].status}'. It must be submitted as 'Finished' by the production department first.`);
         } else {
             const table = type === 'Purchase' ? 'purchase' : 'delivery';
-            const [rows] = await connection.query(`SELECT status FROM ${table} WHERE ID = ?`, [id]);
+            const [rows] = await connection.query(`SELECT status FROM ${table} WHERE ID = ? FOR UPDATE`, [id]);
             if (rows.length === 0) throw new Error('Order not found');
             if (rows[0].status === 'Processed') throw new Error('Order is already processed');
         }
@@ -1171,7 +1536,7 @@ exports.processBincardTransaction = async (req, res) => {
 
             if (!isInc) {
                 const [stockRows] = await connection.query(
-                    'SELECT onHand FROM warehouse_stock WHERE itemId = ? AND warehouseId = ?',
+                    'SELECT onHand FROM warehouse_stock WHERE itemId = ? AND warehouseId = ? FOR UPDATE',
                     [itemId, warehouseId]
                 );
                 const currentStock = stockRows.length > 0 ? parseFloat(stockRows[0].onHand) : 0;
@@ -1204,8 +1569,8 @@ exports.processBincardTransaction = async (req, res) => {
                 ON DUPLICATE KEY UPDATE onHand = onHand + ?
             `, [itemId, warehouseId, (isInc ? qty : -qty), (isInc ? qty : -qty)]);
 
-            // Global stock
-            const [qRows] = await connection.query('SELECT id, onHand, available, committed FROM quantities WHERE itemsId = ?', [itemId]);
+            // Global stock (locked)
+            const [qRows] = await connection.query('SELECT id, onHand, available, committed FROM quantities WHERE itemsId = ? FOR UPDATE', [itemId]);
             if (qRows.length > 0) {
                 if (type === 'Purchase') {
                     // Purchase: Move from Committed to OnHand (Available was increased at creation)
@@ -1260,9 +1625,11 @@ exports.processBincardTransaction = async (req, res) => {
 
         // 3. Mark processed
         if (type === 'Purchase') {
-            await connection.query(`UPDATE purchase SET status = 'Processed' WHERE ID = ?`, [id]);
+            await connection.query("UPDATE purchase SET status = 'Processed' WHERE ID = ?", [id]);
+        } else if (type === 'Delivery') {
+            await connection.query("UPDATE delivery SET status = 'Processed' WHERE ID = ?", [id]);
         } else if (type === 'Production') {
-            await connection.query(`UPDATE production_orders SET status = 'In Progress' WHERE id = ?`, [id]);
+            await connection.query("UPDATE production_orders SET status = 'In Progress' WHERE id = ?", [id]);
         } else if (type === 'Finished Product') {
             await connection.query(`
                 UPDATE production_orders 
@@ -1272,8 +1639,7 @@ exports.processBincardTransaction = async (req, res) => {
         }
 
         // 4. Record unified transaction
-        const [txMax] = await connection.query('SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) as maxId FROM transactions');
-        const nextTId = `TRA-${(txMax[0].maxId || 0) + 1}`;
+        const nextTId = await nextAtomicId(connection, 'transactions', 'TRA-');
         const isUnifiedInc = (type === 'Purchase' || type === 'Finished Product');
         const totalQty = items.reduce((sum, i) => sum + parseFloat(i.Quantity||0), 0);
         await connection.query('INSERT INTO transactions (id, tranIDs, quantity) VALUES (?, ?, ?)', [nextTId, id, (isUnifiedInc ? totalQty : -totalQty)]);

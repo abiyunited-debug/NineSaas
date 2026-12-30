@@ -74,6 +74,16 @@ exports.login = async (req, res) => {
             return res.status(401).json({ message: 'Invalid credentials' });
         }
 
+        if (user.isActive === 0 || user.isActive === false) {
+            return res.status(403).json({
+                code: 'ACCOUNT_SUSPENDED',
+                message: 'Your account has been suspended. Contact an administrator.'
+            });
+        }
+
+        // Best-effort non-blocking lastLoginAt update
+        tenantDb.query('UPDATE users SET lastLoginAt = NOW() WHERE id = ?', [user.id]).catch(() => {});
+
         let parsedPermissions = null;
         try {
             parsedPermissions = typeof user.permissions === 'string' ? JSON.parse(user.permissions) : user.permissions;
@@ -136,6 +146,12 @@ exports.getMe = async (req, res) => {
         );
         if (users.length === 0) return res.status(404).json({ message: 'User not found' });
         const user = users[0];
+        if (user.isActive === 0 || user.isActive === false) {
+            return res.status(401).json({
+                code: 'ACCOUNT_SUSPENDED',
+                message: 'Your account has been suspended. Please contact an administrator.'
+            });
+        }
         let parsedPermissions = null;
         try {
             parsedPermissions = typeof user.permissions === 'string' ? JSON.parse(user.permissions) : user.permissions;
@@ -145,6 +161,11 @@ exports.getMe = async (req, res) => {
             firstName: user.firstName,
             lastName: user.lastName,
             username: user.username,
+            email: user.email || null,
+            phone: user.phone || null,
+            isActive: user.isActive === undefined || user.isActive === null ? true : Boolean(user.isActive),
+            lastLoginAt: user.lastLoginAt || null,
+            lastPasswordChangedAt: user.lastPasswordChangedAt || null,
             role: user.role,
             roleId: user.roleId,
             permissions: parsedPermissions,
@@ -168,6 +189,9 @@ function isPasswordStrong(password) {
 
 exports.register = async (req, res) => {
     try {
+        if (!req.user || String(req.user.role || '').trim().toLowerCase() !== 'admin') {
+            return res.status(403).json({ message: 'Direct registration is disabled. Ask an administrator to create your account.' });
+        }
         const { firstName, lastName, username, password, roleId } = req.body;
 
         if (!isPasswordStrong(password)) {

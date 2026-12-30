@@ -15,23 +15,43 @@ const SuperAdmin = lazy(() => import('./pages/SuperAdmin'));
 const logoutUser = () => {
   localStorage.removeItem('token');
   localStorage.removeItem('user');
+  localStorage.removeItem('app_type');
+  localStorage.removeItem('enabled_apps');
   const base = window.location.pathname.startsWith('/nineapp') ? '/nineapp' : '';
   window.location.href = `${base}/login`;
 };
 
+function decodeJwtPayload(tokenStr) {
+  if (!tokenStr || tokenStr === 'null' || tokenStr === 'undefined') return null;
+  try {
+    const parts = tokenStr.split('.');
+    if (parts.length !== 3) return null;
+    return JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+  } catch (_) {
+    return null;
+  }
+}
+
 axios.interceptors.request.use(config => {
-  const token = localStorage.getItem('token');
-  if (token && token !== 'null' && token !== 'undefined') {
-    config.headers['Authorization'] = `Bearer ${token}`;
-    config.headers['x-auth-token'] = token;
+  const cleanUrl = String(config.url || '').split('?')[0];
+  const isLoginReq = cleanUrl.endsWith('/auth/login');
+
+  if (!isLoginReq) {
+    const token = localStorage.getItem('token');
+    if (token && token !== 'null' && token !== 'undefined') {
+      config.headers['Authorization'] = `Bearer ${token}`;
+      config.headers['x-auth-token'] = token;
+    }
   }
   const sub = getHostSubdomain() || localStorage.getItem('workspace');
   if (sub && sub !== 'null' && sub !== 'undefined') {
     config.headers['x-tenant-subdomain'] = sub;
   }
-  const activeAppHdr = localStorage.getItem('app_type');
-  if (activeAppHdr && activeAppHdr !== 'null' && activeAppHdr !== 'undefined') {
-    config.headers['x-app-type'] = activeAppHdr;
+  if (!isLoginReq) {
+    const activeAppHdr = localStorage.getItem('app_type');
+    if (activeAppHdr && activeAppHdr !== 'null' && activeAppHdr !== 'undefined') {
+      config.headers['x-app-type'] = activeAppHdr;
+    }
   }
   return config;
 });
@@ -64,6 +84,7 @@ axios.interceptors.response.use(
       status === 401 ||
       code === 'SESSION_EXPIRED' ||
       code === 'ROLE_CHANGED' ||
+      code === 'ACCOUNT_SUSPENDED' ||
       code === 'USER_REMOVED';
 
     if (shouldLogout) {
@@ -136,20 +157,39 @@ function App() {
       .then(res => {
         if (res.data) {
           setTenantInfo(res.data);
-          // Only override app_type on initial load if not already logged into a switched app
+          const activeToken = localStorage.getItem('token');
+          const decoded = decodeJwtPayload(activeToken);
           const storedApp = localStorage.getItem('app_type');
           const serverApps = Array.isArray(res.data.enabled_apps) ? res.data.enabled_apps : [];
-          if (!storedApp || (serverApps.length > 0 && !serverApps.includes(storedApp))) {
-            if (res.data.app_type) {
-              setAppType(res.data.app_type);
-              localStorage.setItem('app_type', res.data.app_type);
-            }
-          }
-          // For Admin users, keep enabledApps synced with newly added apps on this subdomain
           const curUser = (() => { try { return JSON.parse(localStorage.getItem('user')); } catch { return null; } })();
-          if (curUser?.role && curUser.role.toLowerCase() === 'admin' && serverApps.length > 0) {
-            setEnabledApps(serverApps);
-            localStorage.setItem('enabled_apps', JSON.stringify(serverApps));
+          const isAdmin = Boolean(curUser?.role && curUser.role.toLowerCase() === 'admin');
+
+          if (activeToken && decoded) {
+            // Authenticated session: bind strictly to the token's appType & accessibleApps (never overwrite with primary app)
+            const tokenApp = decoded.appType || storedApp;
+            if (tokenApp && (serverApps.length === 0 || serverApps.includes(tokenApp))) {
+              setAppType(tokenApp);
+              localStorage.setItem('app_type', tokenApp);
+            }
+            if (isAdmin && serverApps.length > 0) {
+              setEnabledApps(serverApps);
+              localStorage.setItem('enabled_apps', JSON.stringify(serverApps));
+            } else if (Array.isArray(decoded.accessibleApps) && decoded.accessibleApps.length > 0) {
+              const scoped = serverApps.length > 0
+                ? decoded.accessibleApps.filter(a => serverApps.includes(a))
+                : decoded.accessibleApps;
+              const finalApps = scoped.length > 0 ? scoped : [tokenApp || 'inventory'];
+              setEnabledApps(finalApps);
+              localStorage.setItem('enabled_apps', JSON.stringify(finalApps));
+            }
+          } else {
+            // Unauthenticated / login page hydration
+            if (!storedApp || (serverApps.length > 0 && !serverApps.includes(storedApp))) {
+              if (res.data.app_type) {
+                setAppType(res.data.app_type);
+                localStorage.setItem('app_type', res.data.app_type);
+              }
+            }
           }
         }
       })

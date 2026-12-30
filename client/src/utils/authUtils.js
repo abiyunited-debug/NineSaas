@@ -6,27 +6,20 @@ export const MODULE_TABS = {
         { id: 'Sales', label: 'Sales / Invoices' },
         { id: 'Sales Orders', label: 'Sales Orders' },
         { id: 'Proformas', label: 'Proformas' },
-        { id: 'Credit Sales', label: 'Credit Sales' },
-        { id: 'Customer Balances', label: 'Customer Balances' },
+        { id: 'Credit & Balances', label: 'Credit & Balances' },
         { id: 'Customer Requests', label: 'Customer Requests' }
     ],
     inventory: [
-        { id: 'Items', label: 'Items' },
-        { id: 'Quantities', label: 'Quantities' },
-        { id: 'Adjustments', label: 'Adjustments' },
-        { id: 'BeginBalances', label: 'Begin Balances' },
-        { id: 'Units', label: 'Units' },
-        { id: 'Sizes', label: 'Sizes' },
-        { id: 'Codes', label: 'Codes' },
-        { id: 'Categories', label: 'Categories' },
-        { id: 'Item Types', label: 'Item Types' },
-        { id: 'Models', label: 'Models' },
-        { id: 'Taxes', label: 'Taxes' }
+        { id: 'Items', label: 'Items Catalog' },
+        { id: 'Quantities', label: 'Stock & Quantities' },
+        { id: 'Adjustments', label: 'Adjustments & Opening Stock' },
+        { id: 'CatalogSetup', label: 'Catalog Setup' }
     ],
     purchases: [
-        { id: 'history', label: 'Purchase History' },
-        { id: 'balances', label: 'Vendor Balances' },
-        { id: 'credits', label: 'Credit Purchases' }
+        { id: 'history', label: 'Purchase Bills' },
+        { id: 'balances', label: 'Vendor Accounts' },
+        { id: 'credits', label: 'AP Credits & Aging' },
+        { id: 'log', label: 'Payments & Wallet Log' }
     ],
     production: [
         { id: 'requests', label: 'Raw Material Requests' },
@@ -34,10 +27,10 @@ export const MODULE_TABS = {
         { id: 'history', label: 'Production History' }
     ],
     deliveries: [
-        { id: 'history', label: 'Delivery History' },
-        { id: 'bincards', label: 'Bincards' },
-        { id: 'stock', label: 'Warehouse Stock' },
-        { id: 'warehouses', label: 'Warehouses' }
+        { id: 'history', label: 'Deliveries' },
+        { id: 'queue', label: 'Pending Bincard Queue' },
+        { id: 'bincards', label: 'Bincard History' },
+        { id: 'stock', label: 'Warehouses & Stock' }
     ],
     partners: [
         { id: 'Customers', label: 'Customers' },
@@ -46,21 +39,27 @@ export const MODULE_TABS = {
     ],
     finance: [
         { id: 'Accounts', label: 'Bank & Cash Accounts' },
-        { id: 'Ledger', label: 'Account Ledger Statement' }
+        { id: 'Ledger', label: 'Bank Ledger' },
+        { id: 'Reconciliation', label: 'Reconciliation' },
+        { id: 'Categories', label: 'Categories' }
     ],
     reports: [
-        { id: 'sales', label: 'Sales & Revenue' },
-        { id: 'top_selling', label: 'Top Selling Items' },
-        { id: 'conversion', label: 'Proforma Conversion' },
+        { id: 'sales', label: 'Sales & Margin' },
+        { id: 'top_selling', label: 'Profit by SKU' },
+        { id: 'ar_ap_aging', label: 'AR / AP Aging' },
+        { id: 'valuation', label: 'Stock Valuation' },
+        { id: 'reorder_dead_stock', label: 'Reorder & Dead Stock' },
+        { id: 'cash_flow', label: 'Cash Flow & Bank' },
+        { id: 'conversion', label: 'Proforma Pipeline' },
         { id: 'purchases', label: 'Purchases & Procurement' },
-        { id: 'valuation', label: 'Inventory Stock Valuation' },
+        { id: 'tax', label: 'ERCA Tax & VAT' },
         { id: 'item_ledger', label: 'Item Ledger Warehouse' },
-        { id: 'item_sp_ledger', label: 'Item Ledger' },
-        { id: 'tax', label: 'VAT & Tax Compliance' }
+        { id: 'item_sp_ledger', label: 'Item Ledger' }
     ],
     users: [
         { id: 'Users', label: 'Users' },
-        { id: 'Roles', label: 'Roles' }
+        { id: 'Roles', label: 'Roles' },
+        { id: 'Matrix', label: 'Access Matrix' }
     ],
     settings: [
         { id: 'General', label: 'General' },
@@ -93,14 +92,6 @@ export const hasPermission = (user, module, action) => {
     // e.g., user.permissions['inventory']['view']
     const modPermissions = user.permissions[module];
     if (!modPermissions) {
-        // Fallback for reports: available if user can view sales, purchases, or dashboard
-        if (module === 'reports' && (action === 'view')) {
-            return !!(user.permissions?.sales?.view || user.permissions?.purchases?.view || user.permissions?.dashboard?.view);
-        }
-        // Fallback for finance: available if user can view sales, purchases, or settings
-        if (module === 'finance' && (action === 'view')) {
-            return !!(user.permissions?.sales?.view || user.permissions?.purchases?.view || user.permissions?.settings?.view || user.permissions?.dashboard?.view);
-        }
         return false;
     }
 

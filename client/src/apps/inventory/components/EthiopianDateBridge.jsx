@@ -81,8 +81,35 @@ const EthiopianDateBridge = () => {
       const rect = inp.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return;
 
-      // Check if input is visible in viewport
-      if (rect.bottom < 0 || rect.top > window.innerHeight) return;
+      const isInModal = Boolean(inp.closest('.modal-overlay, .erp-drawer, .erp-drawer-backdrop, .modal'));
+
+      // Check if input is visible in viewport and clear of the sticky topbar (46px)
+      const minTop = isInModal ? 0 : 52;
+      if (rect.bottom <= minTop || rect.top < minTop || rect.top > window.innerHeight - 8) return;
+
+      // Check if input is clipped by any scrollable ancestor
+      let clipped = false;
+      let parent = inp.parentElement;
+      while (parent && parent !== document.body) {
+        const style = window.getComputedStyle(parent);
+        if (/(auto|scroll|hidden|clip)/.test(style.overflowY || '') || /(auto|scroll|hidden|clip)/.test(style.overflowX || '')) {
+          const pRect = parent.getBoundingClientRect();
+          if (rect.top < pRect.top - 1 || rect.bottom > pRect.bottom + 1 || rect.left < pRect.left - 1 || rect.right > pRect.right + 1) {
+            clipped = true;
+            break;
+          }
+        }
+        parent = parent.parentElement;
+      }
+      if (clipped) return;
+
+      // Check if input is obscured by an open menu, dropdown, topbar, or modal
+      const cx = Math.min(window.innerWidth - 1, Math.max(0, rect.left + rect.width / 2));
+      const cy = Math.min(window.innerHeight - 1, Math.max(0, rect.top + rect.height / 2));
+      const topEl = document.elementFromPoint(cx, cy);
+      if (topEl && topEl !== inp && !inp.contains(topEl) && !topEl.closest('.eth-input-badge-pill')) {
+        return;
+      }
 
       const val = inp.value || todayISO;
       const eth = gregorianToEthiopian(val);
@@ -101,7 +128,7 @@ const EthiopianDateBridge = () => {
       const heightRound = Math.round(rect.height);
       const ethShort = `${eth.monthAm} ${eth.day}, ${eth.year}`;
 
-      sigParts.push(`${idx}:${topRound},${leftRound},${widthRound},${heightRound}:${inp.value}:${ethShort}`);
+      sigParts.push(`${idx}:${topRound},${leftRound},${widthRound},${heightRound}:${isInModal ? 1 : 0}:${inp.value}:${ethShort}`);
 
       badges.push({
         id: idx,
@@ -109,6 +136,7 @@ const EthiopianDateBridge = () => {
         left: leftRound,
         width: widthRound,
         height: heightRound,
+        isInModal,
         hasValue: Boolean(inp.value),
         ethShort,
         inputEl: inp
@@ -218,21 +246,36 @@ const EthiopianDateBridge = () => {
     };
   }, [isOpen, pickerMode, openPickerForInput, todayISO, todayGregYear, todayGregMonth]);
 
-  // Keep input badges synced on scroll, resize, and DOM updates
+  // Keep input badges synced on scroll, resize, click, and DOM updates
   useEffect(() => {
+    let rafId = null;
+    const scheduleUpdate = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        updateInputBadges();
+      });
+    };
+    const handleClickUpdate = () => {
+      setTimeout(scheduleUpdate, 20);
+    };
+
     updateInputBadges();
-    const interval = setInterval(updateInputBadges, 600);
-    window.addEventListener('scroll', updateInputBadges, true);
-    window.addEventListener('resize', updateInputBadges);
-    document.addEventListener('input', updateInputBadges, true);
-    document.addEventListener('change', updateInputBadges, true);
+    const interval = setInterval(updateInputBadges, 500);
+    window.addEventListener('scroll', scheduleUpdate, true);
+    window.addEventListener('resize', scheduleUpdate);
+    document.addEventListener('input', scheduleUpdate, true);
+    document.addEventListener('change', scheduleUpdate, true);
+    document.addEventListener('click', handleClickUpdate, true);
 
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       clearInterval(interval);
-      window.removeEventListener('scroll', updateInputBadges, true);
-      window.removeEventListener('resize', updateInputBadges);
-      document.removeEventListener('input', updateInputBadges, true);
-      document.removeEventListener('change', updateInputBadges, true);
+      window.removeEventListener('scroll', scheduleUpdate, true);
+      window.removeEventListener('resize', scheduleUpdate);
+      document.removeEventListener('input', scheduleUpdate, true);
+      document.removeEventListener('change', scheduleUpdate, true);
+      document.removeEventListener('click', handleClickUpdate, true);
     };
   }, [updateInputBadges]);
 
@@ -405,10 +448,10 @@ const EthiopianDateBridge = () => {
           className={`eth-input-badge-pill ${b.hasValue ? 'active' : 'placeholder-mode'}`}
           style={{
             position: 'fixed',
-            top: b.top + b.height - 17,
-            left: b.left + 8,
-            maxWidth: Math.max(80, b.width - 16),
-            zIndex: 990
+            top: b.top + b.height + 2,
+            left: b.left,
+            maxWidth: Math.max(96, b.width),
+            zIndex: b.isInModal ? 1230 : 15
           }}
           onMouseDown={(e) => {
             e.preventDefault();

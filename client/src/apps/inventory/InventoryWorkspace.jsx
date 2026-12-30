@@ -11,6 +11,7 @@ import { getLogoUrl } from '../../utils/domainUtils';
 import EthiopianDateBridge from '../../components/EthiopianDateBridge';
 import AppSwitcher from '../../components/AppSwitcher';
 import { formatEthiopianDate, parseDisplayDateToEthiopian } from '../../utils/ethiopianDate';
+import { useCalendarMode } from '../../utils/calendarMode';
 
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const UsersPage = lazy(() => import('./pages/Users'));
@@ -126,6 +127,7 @@ const InventoryWorkspace = ({ user, darkMode, toggleDark, onLogout, tenantInfo, 
   const { t, language } = useLanguage();
   const location = useLocation();
   const [isSidebarOpen, setSidebarOpen] = useState(false);
+  const [calendarMode, setCalendarMode] = useCalendarMode();
   const [openGroup, setOpenGroup] = useState(null);
   const [mobileTableView, setMobileTableView] = useState(() => localStorage.getItem('mobile_list_mode') === 'table');
   const navRef = useRef(null);
@@ -242,9 +244,35 @@ const InventoryWorkspace = ({ user, darkMode, toggleDark, onLogout, tenantInfo, 
         <div className="topbar-right">
           <button type="button" onClick={() => window.dispatchEvent(new CustomEvent('open-ethiopian-calendar'))} className="eth-topbar-date-pill">
             <Calendar size={13} />
-            <span className="greg-main-pill">{new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
-            <span className="eth-sub-pill">• {formatEthiopianDate(new Date())}</span>
+            {(calendarMode === 'GC' || calendarMode === 'BOTH') && (
+              <span className="greg-main-pill">{new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
+            )}
+            {(calendarMode === 'EC' || calendarMode === 'BOTH') && (
+              <span className="eth-sub-pill">{calendarMode === 'BOTH' ? '• ' : ''}{formatEthiopianDate(new Date())}</span>
+            )}
           </button>
+          <select
+            aria-label="Date display format"
+            title="Choose date display format (Gregorian, Ethiopian, or Both)"
+            value={calendarMode}
+            onChange={(e) => setCalendarMode(e.target.value)}
+            style={{
+              height: 26,
+              padding: '0 6px',
+              borderRadius: 5,
+              border: '1px solid rgba(255,255,255,0.22)',
+              background: 'rgba(255,255,255,0.1)',
+              color: '#ffffff',
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: 'pointer',
+              outline: 'none'
+            }}
+          >
+            <option value="GC" style={{ color: '#0f172a' }}>GC</option>
+            <option value="EC" style={{ color: '#0f172a' }}>EC</option>
+            <option value="BOTH" style={{ color: '#0f172a' }}>Both</option>
+          </select>
           <button type="button" onClick={() => setMobileTableView(p => !p)} className="mobile-list-mode-btn mobile-only">
             {mobileTableView ? <LayoutList size={14} /> : <TableIcon size={14} />}
             <span>{mobileTableView ? 'Cards' : 'Table'}</span>

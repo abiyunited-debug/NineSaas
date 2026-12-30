@@ -2,6 +2,13 @@ const db = require('../config/db');
 const bcrypt = require('bcrypt');
 const { invalidateUserAuthCache } = require('../../../utils/sessionAuth');
 const { clearRolePermissionCache } = require('../../../middleware/permissionMiddleware');
+const { syncUserAcrossApps } = require('../../../utils/multiAppUserSync');
+
+const getTenantKey = (req) => {
+    const sub = req.tenant?.subdomain || req.user?.subdomain || null;
+    if (!sub) return null;
+    return `${sub}:${req.activeApp || 'hr'}`;
+};
 
 exports.getUsers = async (req, res) => {
     try {
@@ -28,7 +35,15 @@ exports.createUser = async (req, res) => {
             'INSERT INTO users (firstName, lastName, username, password, roleId) VALUES (?, ?, ?, ?, ?)',
             [firstName.trim(), (lastName || '').trim(), username.trim(), hash, roleId || 2]
         );
-        res.status(201).json({ id: result.insertId, message: 'User created successfully' });
+        const syncRes = await syncUserAcrossApps(req, {
+            username: username.trim(),
+            firstName: firstName.trim(),
+            lastName: (lastName || '').trim(),
+            passwordHash: hash,
+            appAccess: req.body?.appAccess,
+            syncToApps: req.body?.syncToApps
+        });
+        res.status(201).json({ id: result.insertId, message: 'User created successfully', syncedApps: syncRes.syncedApps || [] });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -37,8 +52,11 @@ exports.createUser = async (req, res) => {
 exports.updateUser = async (req, res) => {
     try {
         const { firstName, lastName, username, password, roleId } = req.body;
+        const [[existing]] = await db.query('SELECT password FROM users WHERE id = ?', [req.params.id]);
+        let effectiveHash = existing?.password || null;
         if (password && password.trim()) {
             const hash = await bcrypt.hash(password.trim(), 10);
+            effectiveHash = hash;
             await db.query(
                 'UPDATE users SET firstName=?, lastName=?, username=?, password=?, roleId=? WHERE id=?',
                 [firstName.trim(), (lastName || '').trim(), username.trim(), hash, roleId || 2, req.params.id]
@@ -49,8 +67,16 @@ exports.updateUser = async (req, res) => {
                 [firstName.trim(), (lastName || '').trim(), username.trim(), roleId || 2, req.params.id]
             );
         }
-        invalidateUserAuthCache(req.tenant?.subdomain || null, req.params.id);
-        res.json({ message: 'User updated successfully' });
+        const syncRes = await syncUserAcrossApps(req, {
+            username: username.trim(),
+            firstName: firstName.trim(),
+            lastName: (lastName || '').trim(),
+            passwordHash: effectiveHash,
+            appAccess: req.body?.appAccess,
+            syncToApps: req.body?.syncToApps
+        });
+        invalidateUserAuthCache(getTenantKey(req), req.params.id);
+        res.json({ message: 'User updated successfully', syncedApps: syncRes.syncedApps || [] });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -62,7 +88,7 @@ exports.deleteUser = async (req, res) => {
             return res.status(400).json({ message: 'You cannot delete your own active account.' });
         }
         await db.query('DELETE FROM users WHERE id = ?', [req.params.id]);
-        invalidateUserAuthCache(req.tenant?.subdomain || null, req.params.id);
+        invalidateUserAuthCache(getTenantKey(req), req.params.id);
         res.json({ message: 'User deleted' });
     } catch (e) {
         res.status(500).json({ error: e.message });

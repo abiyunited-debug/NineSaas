@@ -44,13 +44,14 @@ function normalizePermissionsForHash(permissions) {
 }
 
 /**
- * Deterministic 16-char SHA-256 fingerprint of a user's active role, role permissions, and password hash.
- * Any change to roleId, role name, role permissions, or password immediately changes this fingerprint.
+ * Deterministic 16-char SHA-256 fingerprint of a user's active role, role permissions, isActive state, and password hash.
+ * Any change to roleId, role name, role permissions, isActive, or password immediately changes this fingerprint.
  */
-function computeAuthFingerprint({ roleId, role, permissions, password }) {
+function computeAuthFingerprint({ roleId, role, permissions, password, isActive }) {
     const permStr = normalizePermissionsForHash(permissions);
     const pwdTail = password ? String(password).slice(-12) : '';
-    const raw = `${roleId ?? ''}|${String(role || '').trim().toLowerCase()}|${permStr}|${pwdTail}`;
+    const activeFlag = isActive === undefined || isActive === null ? '1' : (isActive ? '1' : '0');
+    const raw = `${roleId ?? ''}|${String(role || '').trim().toLowerCase()}|${permStr}|${pwdTail}|${activeFlag}`;
     return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
 }
 
@@ -78,21 +79,36 @@ async function getLiveUserAuthState(db, tenantKey, userId) {
         return cached;
     }
 
-    const [rows] = await db.query(
-        'SELECT u.id, u.roleId, u.password, r.role, r.permissions FROM users u LEFT JOIN roles r ON u.roleId = r.roleId WHERE u.id = ? LIMIT 1',
-        [userId]
-    );
+    let rows;
+    try {
+        [rows] = await db.query(
+            'SELECT u.id, u.roleId, u.password, u.isActive, r.role, r.permissions FROM users u LEFT JOIN roles r ON u.roleId = r.roleId WHERE u.id = ? LIMIT 1',
+            [userId]
+        );
+    } catch (err) {
+        // Fallback for non-inventory apps (e.g. Building/HR) whose users table may not yet have isActive
+        if (err && err.code === 'ER_BAD_FIELD_ERROR') {
+            [rows] = await db.query(
+                'SELECT u.id, u.roleId, u.password, r.role, r.permissions FROM users u LEFT JOIN roles r ON u.roleId = r.roleId WHERE u.id = ? LIMIT 1',
+                [userId]
+            );
+        } else {
+            throw err;
+        }
+    }
 
     if (!rows || rows.length === 0) {
-        const entry = { exists: false, afp: null, role: null, roleId: null, ts: Date.now() };
+        const entry = { exists: false, isActive: false, afp: null, role: null, roleId: null, ts: Date.now() };
         authFpCache.set(cacheKey, entry);
         return entry;
     }
 
     const u = rows[0];
+    const isActive = u.isActive === undefined || u.isActive === null ? true : Boolean(u.isActive);
     const entry = {
         exists: true,
-        afp: computeAuthFingerprint(u),
+        isActive,
+        afp: computeAuthFingerprint({ ...u, isActive }),
         role: u.role,
         roleId: u.roleId,
         ts: Date.now()

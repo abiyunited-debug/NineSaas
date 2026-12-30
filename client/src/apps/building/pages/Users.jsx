@@ -4,6 +4,7 @@ import { Plus, Edit2, Trash2, ShieldCheck, Users as UsersIcon, Tag, ChevronDown,
 import { hasPermission, hasTabPermission, getFirstAllowedTab, MODULE_TABS } from '../utils/authUtils';
 import API_URL from '../config';
 import ResponsiveTabs from '../components/ResponsiveTabs';
+import MultiAppAccessPicker from '../../../components/MultiAppAccessPicker';
 
 const Users = ({ user }) => {
     const API_BASE = API_URL;
@@ -26,6 +27,7 @@ const Users = ({ user }) => {
     const [showColSelector, setShowColSelector] = useState(false);
     const [formData, setFormData] = useState({ id: null, firstName: '', lastName: '', username: '', password: '', roleId: 1 });
     const [confirmPassword, setConfirmPassword] = useState('');
+    const [appAccess, setAppAccess] = useState([]);
 
     useEffect(() => {
         if (availableTabs.length > 0 && !hasTabPermission(user, 'users', activeTab)) {
@@ -220,14 +222,16 @@ const Users = ({ user }) => {
         }
 
         try {
+            const payload = appAccess.length > 0 ? { ...formData, appAccess } : formData;
             if (formData.id) {
-                await axios.put(`${API_BASE}/users/${formData.id}`, formData);
+                await axios.put(`${API_BASE}/users/${formData.id}`, payload);
             } else {
-                await axios.post(`${API_BASE}/users`, formData);
+                await axios.post(`${API_BASE}/users`, payload);
             }
             setShowModal(false);
             setFormData({ id: null, firstName: '', lastName: '', username: '', password: '', roleId: 1 });
             setConfirmPassword('');
+            setAppAccess([]);
             fetchUsers();
         } catch (err) { 
             alert(err.response?.data?.message || 'Error saving user'); 
@@ -251,7 +255,7 @@ const Users = ({ user }) => {
         } catch (err) { alert(err.response?.data?.message || 'Error saving role'); }
     };
 
-    const handleEdit = (user) => { setFormData({ ...user, password: '' }); setConfirmPassword(''); setShowModal(true); };
+    const handleEdit = (user) => { setFormData({ ...user, password: '' }); setConfirmPassword(''); setAppAccess([]); setShowModal(true); };
 
     const handleDelete = async (id) => {
         if (confirm('Are you sure?')) {
@@ -538,6 +542,8 @@ const Users = ({ user }) => {
                                     {roles && roles.map(r => <option key={r.roleId} value={r.roleId}>{r.role}</option>)}
                                 </select>
                             </div>
+
+                            <MultiAppAccessPicker currentApp="building" value={appAccess} onChange={setAppAccess} />
 
                             <div className="form-actions mt-4 d-flex justify-content-between">
                                 <div>

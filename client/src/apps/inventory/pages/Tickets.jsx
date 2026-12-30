@@ -171,7 +171,7 @@ const TicketsPage = () => {
     const loadData = async () => {
         try {
             const [uR, iR, tR, rR, cR] = await Promise.allSettled([
-                axios.get(`${API_DEPS}/users`),
+                axios.get(`${API_DEPS}/users/lookup`),
                 axios.get(`${API_DEPS}/inventory/items`),
                 axios.get(API_BASE),
                 axios.get(`${API_BASE}/resolutions/all`),

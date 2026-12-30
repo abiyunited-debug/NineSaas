@@ -3,6 +3,7 @@ import axios from 'axios';
 import { Plus, Trash2, X, ShieldCheck } from 'lucide-react';
 import API_URL from '../config';
 import DataTableWrapper from '../../../components/DataTableWrapper';
+import MultiAppAccessPicker from '../../../components/MultiAppAccessPicker';
 
 const Users = () => {
   const [users, setUsers] = useState([]);
@@ -10,6 +11,7 @@ const Users = () => {
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState({ firstName: '', lastName: '', username: '', password: '', roleId: 2 });
+  const [appAccess, setAppAccess] = useState([]);
 
   const loadData = async () => {
     const [uRes, rRes] = await Promise.all([
@@ -25,22 +27,25 @@ const Users = () => {
   const openNew = () => {
     setEditing(null);
     setForm({ firstName: '', lastName: '', username: '', password: '', roleId: roles[0]?.roleId || 1 });
+    setAppAccess([]);
     setShowModal(true);
   };
 
   const openEdit = (u) => {
     setEditing(u);
     setForm({ firstName: u.firstName, lastName: u.lastName || '', username: u.username, password: '', roleId: u.roleId || 2 });
+    setAppAccess([]);
     setShowModal(true);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     try {
+      const payload = appAccess.length > 0 ? { ...form, appAccess } : form;
       if (editing) {
-        await axios.put(`${API_URL}/users/${editing.id}`, form);
+        await axios.put(`${API_URL}/users/${editing.id}`, payload);
       } else {
-        await axios.post(`${API_URL}/users`, form);
+        await axios.post(`${API_URL}/users`, payload);
       }
       setShowModal(false);
       loadData();
@@ -139,7 +144,8 @@ const Users = () => {
                   {roles.map(r => <option key={r.roleId} value={r.roleId}>{r.role}</option>)}
                 </select>
               </div>
-              <div className="form-actions" style={{ justifyContent: editing ? 'space-between' : 'flex-end' }}>
+              <MultiAppAccessPicker currentApp="hr" value={appAccess} onChange={setAppAccess} />
+              <div className="form-actions" style={{ justifyContent: editing ? 'space-between' : 'flex-end', marginTop: 14 }}>
                 {editing && (
                   <button type="button" className="btn btn-sm btn-outline-danger d-inline-flex align-items-center gap-1" onClick={() => handleDelete(editing)}>
                     <Trash2 size={14} /> Delete

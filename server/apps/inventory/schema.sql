@@ -63,9 +63,12 @@ CREATE TABLE `bank_ledger` (
   `Category` varchar(100) DEFAULT 'General',
   `Reconciled` tinyint(1) DEFAULT 0,
   `UserId` int(11) DEFAULT NULL,
+  `TransferGroupId` varchar(64) DEFAULT NULL,
   `CreatedAt` datetime DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   KEY `idx_pm_date` (`PaymentMethodId`,`TransactionDate`),
+  KEY `idx_pm_txdate` (`PaymentMethodId`,`TransactionDate`,`id`),
+  KEY `idx_transfer_group` (`TransferGroupId`),
   KEY `idx_ref` (`ReferenceId`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
@@ -243,14 +246,14 @@ DROP TABLE IF EXISTS `customer_inquiries`;
 CREATE TABLE `customer_inquiries` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `requestId` varchar(50) DEFAULT NULL,
-  `customerId` int(11) DEFAULT NULL,
+  `customerId` varchar(50) DEFAULT NULL,
   `customerName` varchar(255) DEFAULT NULL,
   `customerPhone` varchar(100) DEFAULT NULL,
   `Date` date DEFAULT NULL,
   `SubPric` decimal(15,2) DEFAULT 0.00,
   `VAT` decimal(15,2) DEFAULT 0.00,
   `TotalPrice` decimal(15,2) DEFAULT 0.00,
-  `itemId` int(11) DEFAULT NULL,
+  `itemId` varchar(50) DEFAULT NULL,
   `itemDescription` varchar(255) DEFAULT NULL,
   `quantity` decimal(10,2) DEFAULT 1.00,
   `targetPrice` decimal(15,2) DEFAULT 0.00,
@@ -258,18 +261,26 @@ CREATE TABLE `customer_inquiries` (
   `status` varchar(50) DEFAULT 'Pending',
   `remark` text DEFAULT NULL,
   `notes` text DEFAULT NULL,
+  `warehouseId` int(11) DEFAULT NULL,
   `salesOrderId` varchar(50) DEFAULT NULL,
+  `proformaId` varchar(50) DEFAULT NULL,
+  `saleId` varchar(50) DEFAULT NULL,
+  `convertedAt` datetime DEFAULT NULL,
   `userId` int(11) DEFAULT NULL,
   `createdAt` datetime DEFAULT current_timestamp(),
   `updatedAt` datetime DEFAULT current_timestamp() ON UPDATE current_timestamp(),
-  PRIMARY KEY (`id`)
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_ci_request_id` (`requestId`),
+  KEY `idx_ci_status` (`status`),
+  KEY `idx_ci_user` (`userId`),
+  KEY `idx_ci_customer` (`customerId`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 DROP TABLE IF EXISTS `customer_inquiry_items`;
 CREATE TABLE `customer_inquiry_items` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `inquiryId` int(11) NOT NULL,
-  `ItemId` int(11) DEFAULT NULL,
+  `ItemId` varchar(50) DEFAULT NULL,
   `itemDescription` varchar(255) NOT NULL,
   `Quantity` decimal(10,2) DEFAULT 1.00,
   `Price` decimal(15,2) DEFAULT 0.00,
@@ -280,7 +291,23 @@ CREATE TABLE `customer_inquiry_items` (
   `taxPercentage` decimal(5,2) DEFAULT 0.00,
   `notes` text DEFAULT NULL,
   PRIMARY KEY (`id`),
-  KEY `idx_cii_inquiry` (`inquiryId`)
+  KEY `idx_cii_inquiry` (`inquiryId`),
+  KEY `idx_cii_item` (`ItemId`),
+  CONSTRAINT `fk_cii_inquiry` FOREIGN KEY (`inquiryId`) REFERENCES `customer_inquiries` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+DROP TABLE IF EXISTS `customer_inquiry_followups`;
+CREATE TABLE `customer_inquiry_followups` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `inquiryId` int(11) NOT NULL,
+  `authorUserId` int(11) DEFAULT NULL,
+  `authorName` varchar(150) NOT NULL,
+  `note` text NOT NULL,
+  `kind` enum('note','status_change','conversion','catalog_map','customer_link') DEFAULT 'note',
+  `createdAt` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_cif_inquiry` (`inquiryId`),
+  CONSTRAINT `fk_cif_inquiry` FOREIGN KEY (`inquiryId`) REFERENCES `customer_inquiries` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
@@ -727,7 +754,9 @@ DROP TABLE IF EXISTS `roles`;
 CREATE TABLE `roles` (
   `roleId` int(11) NOT NULL AUTO_INCREMENT,
   `role` varchar(50) NOT NULL,
+  `description` varchar(255) DEFAULT NULL,
   `permissions` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`permissions`)),
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`roleId`),
   UNIQUE KEY `role` (`role`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -995,13 +1024,18 @@ CREATE TABLE `users` (
   `firstName` varchar(100) NOT NULL,
   `lastName` varchar(100) NOT NULL,
   `username` varchar(50) NOT NULL,
+  `email` varchar(120) DEFAULT NULL,
+  `phone` varchar(30) DEFAULT NULL,
   `password` varchar(255) NOT NULL,
   `roleId` int(11) DEFAULT NULL,
+  `isActive` tinyint(1) NOT NULL DEFAULT 1,
+  `lastLoginAt` datetime DEFAULT NULL,
+  `lastPasswordChangedAt` datetime DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   UNIQUE KEY `username` (`username`),
   KEY `roleId` (`roleId`),
-  CONSTRAINT `users_ibfk_1` FOREIGN KEY (`roleId`) REFERENCES `roles` (`roleId`) ON DELETE SET NULL
+  CONSTRAINT `users_ibfk_1` FOREIGN KEY (`roleId`) REFERENCES `roles` (`roleId`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 

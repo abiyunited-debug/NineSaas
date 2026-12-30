@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const db = require('../config/db');
+const { getTenantPool } = require('../config/tenantManager');
 const { getPluginAppsToMount } = require('../apps/registry');
 const { getJwtSecret, getLocalDayKey, getLiveUserAuthState } = require('../utils/sessionAuth');
 
@@ -100,16 +101,43 @@ module.exports = async (req, res, next) => {
             });
         }
 
-        // 3. Live role / permissions / password / account verification for tenant app users (fail closed)
+        // 2b. App-scope authorization guard for app-prefixed API paths (/inv/, /bmg/, /hr/)
+        // Return 403 (never 401) so cross-app probes never destroy a valid session
+        if (req.tenant && !decoded.isSuperAdmin && decoded.appType) {
+            const isAppPrefixed =
+                path.startsWith('/inv/') || path === '/inv' ||
+                path.startsWith('/bmg/') || path === '/bmg' ||
+                path.startsWith('/hr/') || path === '/hr';
+            if (isAppPrefixed) {
+                const tokenApp = String(decoded.appType).trim().toLowerCase();
+                const reqApp = String(req.activeApp || '').trim().toLowerCase();
+                if (reqApp && tokenApp !== reqApp) {
+                    return res.status(403).json({
+                        code: 'APP_MISMATCH',
+                        message: 'Please switch to this application to access it.'
+                    });
+                }
+            }
+        }
+
+        // 3. Live role / permissions / password / account verification against the TOKEN'S own app DB (fail closed)
         if (decoded.id && !decoded.isSuperAdmin && req.tenant) {
             try {
-                const appKey = req.activeApp || decoded.appType || 'inventory';
-                const tenantKey = `${req.tenant.subdomain}:${appKey}`;
-                const live = await getLiveUserAuthState(db, tenantKey, decoded.id);
+                const tokenApp = String(decoded.appType || req.activeApp || 'inventory').trim().toLowerCase();
+                const tenantKey = `${req.tenant.subdomain}:${tokenApp}`;
+                const tokenDbName = req.tenant.apps?.[tokenApp] || req.tenant.db_name;
+                const tokenAppPool = tokenDbName ? await getTenantPool(tokenDbName) : db;
+                const live = await getLiveUserAuthState(tokenAppPool, tenantKey, decoded.id);
                 if (!live.exists) {
                     return res.status(401).json({
                         code: 'USER_REMOVED',
                         message: 'Your account is no longer active. Please contact your administrator.'
+                    });
+                }
+                if (live.isActive === false) {
+                    return res.status(401).json({
+                        code: 'ACCOUNT_SUSPENDED',
+                        message: 'Your account has been suspended. Please contact an administrator.'
                     });
                 }
                 if (decoded.afp && live.afp !== decoded.afp) {

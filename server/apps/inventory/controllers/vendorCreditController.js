@@ -61,10 +61,13 @@ exports.getVendorBalances = async (req, res) => {
                 v.id,
                 v.name,
                 v.tin,
+                v.phone1,
                 COALESCE((SELECT SUM(TotalPrice) FROM purchase WHERE VendorId = v.id), 0) as totalPurchased,
                 COALESCE((SELECT SUM(RemainingAmount) FROM credit_purchases WHERE VendorId = v.id AND Status != 'Settled'), 0) as creditBalance,
+                COALESCE((SELECT COUNT(*) FROM credit_purchases WHERE VendorId = v.id AND Status != 'Settled'), 0) as openCreditsCount,
+                COALESCE((SELECT MAX(DATEDIFF(NOW(), CreatedAt)) FROM credit_purchases WHERE VendorId = v.id AND Status != 'Settled'), 0) as oldestCreditDays,
                 COALESCE((SELECT SUM(DepositAmount) FROM purchase_deposits WHERE VendorId = v.id), 0) as purchaseDeposits,
-                COALESCE((SELECT SUM(DepositAmount) FROM vendor_wallet WHERE VendorId = v.id AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')), 0) as standaloneWalletDeposits,
+                COALESCE((SELECT SUM(DepositAmount) FROM vendor_wallet WHERE VendorId = v.id AND SourceDepositId IS NULL AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')), 0) as standaloneWalletDeposits,
                 COALESCE((SELECT SUM(AvailableBalance) FROM vendor_wallet WHERE VendorId = v.id), 0) as walletBalance
             FROM vendors v
             ORDER BY v.name ASC
@@ -79,8 +82,11 @@ exports.getVendorBalances = async (req, res) => {
                 id: r.id,
                 name: r.name,
                 tin: r.tin || 'N/A',
+                phone1: r.phone1 || '',
                 totalPurchased: purchased.toFixed(2),
                 creditBalance: parseFloat(r.creditBalance || 0).toFixed(2),
+                openCreditsCount: Number(r.openCreditsCount || 0),
+                oldestCreditDays: Math.max(0, Number(r.oldestCreditDays || 0)),
                 totalPurchaseDeposits: parseFloat(r.purchaseDeposits || 0).toFixed(2),
                 walletBalance: parseFloat(r.walletBalance || 0).toFixed(2),
                 totalDeposited: deposited.toFixed(2),
@@ -98,20 +104,45 @@ exports.getVendorBalances = async (req, res) => {
 exports.getVendorLedger = async (req, res) => {
     try {
         const { vendorId } = req.params;
+        const { startDate, endDate } = req.query;
 
         // Fetch vendor summary
         const [[summaryRow]] = await db.query(`
             SELECT 
                 (SELECT COALESCE(SUM(TotalPrice), 0) FROM purchase WHERE VendorId = ?) as totalPurchased,
                 (SELECT COALESCE(SUM(DepositAmount), 0) FROM purchase_deposits WHERE VendorId = ?) as purchaseDeposits,
-                (SELECT COALESCE(SUM(DepositAmount), 0) FROM vendor_wallet WHERE VendorId = ? AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')) as standaloneWalletDeposits,
-                (SELECT COALESCE(SUM(RemainingAmount), 0) FROM credit_purchases WHERE VendorId = ?) as creditBalance,
+                (SELECT COALESCE(SUM(DepositAmount), 0) FROM vendor_wallet WHERE VendorId = ? AND SourceDepositId IS NULL AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')) as standaloneWalletDeposits,
+                (SELECT COALESCE(SUM(RemainingAmount), 0) FROM credit_purchases WHERE VendorId = ? AND Status != 'Settled') as creditBalance,
                 (SELECT COALESCE(SUM(AvailableBalance), 0) FROM vendor_wallet WHERE VendorId = ?) as walletBalance
         `, [vendorId, vendorId, vendorId, vendorId, vendorId]);
 
         const totalPurchased = parseFloat(summaryRow?.totalPurchased || 0);
         const totalDeposited = parseFloat(summaryRow?.purchaseDeposits || 0) + parseFloat(summaryRow?.standaloneWalletDeposits || 0);
         const netBalance = totalPurchased - totalDeposited;
+
+        // Compute Opening Balance if startDate is supplied
+        let openingBalance = 0;
+        if (startDate) {
+            const [[prevRow]] = await db.query(`
+                SELECT RunningBalance
+                FROM vendor_ledger
+                WHERE VendorId = ? AND DATE(TransactionDate) < ?
+                ORDER BY TransactionDate DESC, id DESC
+                LIMIT 1
+            `, [vendorId, startDate]);
+            openingBalance = prevRow ? parseFloat(prevRow.RunningBalance || 0) : 0;
+        }
+
+        const whereParts = ['VendorId = ?'];
+        const params = [vendorId];
+        if (startDate) {
+            whereParts.push('DATE(TransactionDate) >= ?');
+            params.push(startDate);
+        }
+        if (endDate) {
+            whereParts.push('DATE(TransactionDate) <= ?');
+            params.push(endDate);
+        }
 
         // Read directly from physical vendor_ledger table
         const [ledgerRows] = await db.query(`
@@ -120,6 +151,8 @@ exports.getVendorLedger = async (req, res) => {
                 TransactionType as type,
                 ReferenceId as refId,
                 Detail as detail,
+                DebitAmount as debitAmount,
+                CreditAmount as creditAmount,
                 Amount as amount,
                 Flow as flow,
                 RunningBalance as runningBalance,
@@ -127,9 +160,13 @@ exports.getVendorLedger = async (req, res) => {
                 DATE_FORMAT(TransactionDate, '%Y-%m-%d %H:%i:%s') as dateTime,
                 DATE_FORMAT(TransactionDate, '%Y-%m-%d') as date
             FROM vendor_ledger
-            WHERE VendorId = ?
-            ORDER BY TransactionDate DESC, id DESC
-        `, [vendorId]);
+            WHERE ${whereParts.join(' AND ')}
+            ORDER BY TransactionDate ASC, id ASC
+        `, params);
+
+        const closingBalance = ledgerRows.length > 0
+            ? parseFloat(ledgerRows[ledgerRows.length - 1].runningBalance || 0)
+            : openingBalance;
 
         res.json({
             summary: {
@@ -139,10 +176,140 @@ exports.getVendorLedger = async (req, res) => {
                 creditBalance: parseFloat(summaryRow?.creditBalance || 0).toFixed(2),
                 walletBalance: parseFloat(summaryRow?.walletBalance || 0).toFixed(2)
             },
-            ledger: ledgerRows
+            openingBalance: openingBalance.toFixed(2),
+            closingBalance: closingBalance.toFixed(2),
+            ledger: ledgerRows,
+            entries: ledgerRows
         });
     } catch (e) {
         res.status(500).json({ error: e.message });
+    }
+};
+
+exports.rebuildVendorLedger = async (req, res) => {
+    let connection;
+    try {
+        const { vendorId } = req.params;
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        await connection.query('DELETE FROM vendor_ledger WHERE VendorId = ?', [vendorId]);
+
+        const [purchases] = await connection.query(`
+            SELECT p.ID, p.Date, p.TotalPrice, p.FsNumber, pm.name as pmName
+            FROM purchase p
+            LEFT JOIN paymentmethod pm ON p.PaymentMethodId = pm.id
+            WHERE p.VendorId = ?
+            ORDER BY p.Date ASC, p.ID ASC
+        `, [vendorId]);
+
+        const [credits] = await connection.query(
+            'SELECT id, PurchaseId, TotalAmount, CreatedAt FROM credit_purchases WHERE VendorId = ? ORDER BY CreatedAt ASC, id ASC',
+            [vendorId]
+        );
+
+        const [deposits] = await connection.query(
+            'SELECT id, PurchaseId, DepositAmount, ReferenceNo, Notes, DepositDate FROM purchase_deposits WHERE VendorId = ? ORDER BY DepositDate ASC, id ASC',
+            [vendorId]
+        );
+
+        const [wallets] = await connection.query(
+            'SELECT id, DepositAmount, ReferenceNo, Notes, SourceDepositId, DepositDate FROM vendor_wallet WHERE VendorId = ? ORDER BY DepositDate ASC, id ASC',
+            [vendorId]
+        );
+
+        const [walletApps] = await connection.query(`
+            SELECT vwa.id, vwa.CreditPurchaseId, vwa.AmountApplied, vwa.AppliedAt, cp.PurchaseId
+            FROM vendor_wallet_applications vwa
+            JOIN credit_purchases cp ON vwa.CreditPurchaseId = cp.id
+            WHERE cp.VendorId = ?
+            ORDER BY vwa.AppliedAt ASC, vwa.id ASC
+        `, [vendorId]);
+
+        const events = [];
+        for (const p of purchases) {
+            events.push({
+                date: new Date(p.Date),
+                order: 1,
+                type: 'Purchase',
+                refId: p.ID,
+                detail: `${p.FsNumber || 'Invoice'} (Mode: ${p.pmName || 'N/A'})`,
+                amount: parseFloat(p.TotalPrice || 0),
+                flow: 'Debit'
+            });
+        }
+        for (const c of credits) {
+            events.push({
+                date: new Date(c.CreatedAt),
+                order: 2,
+                type: 'Credit Created',
+                refId: c.id,
+                detail: `Linked to Purchase: ${c.PurchaseId}`,
+                amount: parseFloat(c.TotalAmount || 0),
+                flow: 'Info'
+            });
+        }
+        for (const d of deposits) {
+            events.push({
+                date: new Date(d.DepositDate),
+                order: 3,
+                type: 'Purchase Deposit',
+                refId: d.id,
+                detail: (d.ReferenceNo || '') + (d.Notes ? ` ${d.Notes}` : ''),
+                amount: parseFloat(d.DepositAmount || 0),
+                flow: 'Credit'
+            });
+        }
+        for (const w of wallets) {
+            const isOverflow = Boolean(w.SourceDepositId) || (w.Notes && w.Notes.includes('Auto-wallet overflow')) || (w.Notes && w.Notes.includes('Overpayment'));
+            events.push({
+                date: new Date(w.DepositDate),
+                order: 4,
+                type: 'Wallet Deposit',
+                refId: w.id,
+                detail: (w.ReferenceNo || '') + (w.Notes ? ` ${w.Notes}` : ''),
+                amount: parseFloat(w.DepositAmount || 0),
+                flow: isOverflow ? 'Info' : 'Credit'
+            });
+        }
+        for (const wa of walletApps) {
+            events.push({
+                date: new Date(wa.AppliedAt),
+                order: 5,
+                type: 'Wallet Applied',
+                refId: String(wa.CreditPurchaseId),
+                detail: `Applied to Purchase: ${wa.PurchaseId}`,
+                amount: parseFloat(wa.AmountApplied || 0),
+                flow: 'Info'
+            });
+        }
+
+        events.sort((a, b) => (a.date.getTime() - b.date.getTime()) || (a.order - b.order));
+
+        let runningBal = 0;
+        for (const ev of events) {
+            const amt = parseFloat(ev.amount || 0);
+            let debit = 0;
+            let credit = 0;
+            if (ev.flow === 'Debit') { debit = amt; runningBal += amt; }
+            else if (ev.flow === 'Credit') { credit = amt; runningBal -= amt; }
+            await connection.query(`
+                INSERT INTO vendor_ledger
+                (VendorId, TransactionType, ReferenceId, Detail, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, TransactionDate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `, [vendorId, ev.type, String(ev.refId), ev.detail || '', debit.toFixed(2), credit.toFixed(2), amt.toFixed(2), ev.flow, runningBal.toFixed(2), ev.date]);
+        }
+
+        await recalculateVendorLedger(connection, vendorId);
+        await syncWalletBalance(connection, vendorId);
+
+        await connection.commit();
+        res.json({ message: 'Vendor ledger rebuilt successfully', entriesCount: events.length, closingBalance: runningBal.toFixed(2) });
+    } catch (e) {
+        if (connection) await connection.rollback();
+        res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
     }
 };
 
@@ -167,9 +334,9 @@ exports.addPurchaseDeposit = async (req, res) => {
         const amount = parseFloat(DepositAmount);
         const pmIds = Array.isArray(PaymentMethodIds) ? PaymentMethodIds : (PaymentMethodIds ? [PaymentMethodIds] : []);
 
-        // Check if there is an open credit record for this purchase
+        // Check if there is an open credit record for this purchase (locked)
         const [[credit]] = await connection.query(
-            'SELECT * FROM credit_purchases WHERE PurchaseId = ? AND Status != "Settled"',
+            'SELECT * FROM credit_purchases WHERE PurchaseId = ? AND Status != "Settled" FOR UPDATE',
             [PurchaseId]
         );
 
@@ -199,22 +366,23 @@ exports.addPurchaseDeposit = async (req, res) => {
 
         // Save purchase deposit
         await connection.query(`
-            INSERT INTO purchase_deposits (id, PurchaseId, VendorId, DepositAmount, AppliedToCreditId, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
-            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
-        `, [depId, PurchaseId, custId || null, amount.toFixed(2), appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, combineDateWithCurrentTime(DepositDate), Notes || null]);
+            INSERT INTO purchase_deposits (id, PurchaseId, VendorId, DepositAmount, AppliedAmount, AppliedToCreditId, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+        `, [depId, PurchaseId, custId || null, amount.toFixed(2), appliedCreditId ? appliedAmount.toFixed(2) : null, appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, combineDateWithCurrentTime(DepositDate), Notes || null]);
 
-        // Overflow to wallet
+        // Overflow to wallet (linked via SourceDepositId)
         let walId = null;
         if (overflowAmount > 0 && custId) {
             walId = await nextId(connection, 'vendor_wallet', 'VWL-');
             await connection.query(`
-                INSERT INTO vendor_wallet (id, VendorId, DepositAmount, UsedAmount, AvailableBalance, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
-                VALUES (?, ?, ?, 0, ?, NULL, ?, ?, ?, ?)
+                INSERT INTO vendor_wallet (id, VendorId, DepositAmount, UsedAmount, AvailableBalance, SourceDepositId, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
+                VALUES (?, ?, ?, 0, ?, ?, NULL, ?, ?, ?, ?)
             `, [
                 walId,
                 custId,
                 overflowAmount.toFixed(2),
                 overflowAmount.toFixed(2),
+                depId,
                 JSON.stringify(pmIds),
                 ReferenceNo || null,
                 combineDateWithCurrentTime(DepositDate),
@@ -291,25 +459,47 @@ exports.updatePurchaseDeposit = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [[oldDep]] = await connection.query('SELECT * FROM purchase_deposits WHERE id = ?', [depId]);
+        const [[oldDep]] = await connection.query('SELECT * FROM purchase_deposits WHERE id = ? FOR UPDATE', [depId]);
         if (!oldDep) throw new Error('Deposit not found');
 
-        // Reverse old credit impact
+        // Check linked overflow wallet rows before reversing (block if already spent)
+        const [oldOverflows] = await connection.query(
+            'SELECT id, UsedAmount FROM vendor_wallet WHERE SourceDepositId = ? OR (SourceDepositId IS NULL AND VendorId = ? AND Notes LIKE ? AND DepositDate = ?) FOR UPDATE',
+            [depId, oldDep.VendorId, `%Auto-wallet overflow%on Purchase ${oldDep.PurchaseId}%`, oldDep.DepositDate]
+        );
+        for (const ov of oldOverflows) {
+            if (parseFloat(ov.UsedAmount || 0) > 0) {
+                await connection.rollback();
+                return res.status(400).json({ error: `Cannot edit deposit because its overflow wallet credit (${ov.id}) has already been used.` });
+            }
+        }
+
+        // Reverse old credit impact using exact AppliedAmount
         if (oldDep.AppliedToCreditId) {
+            await connection.query('SELECT id FROM credit_purchases WHERE id = ? FOR UPDATE', [oldDep.AppliedToCreditId]);
+            const oldApplied = oldDep.AppliedAmount !== null && oldDep.AppliedAmount !== undefined
+                ? parseFloat(oldDep.AppliedAmount)
+                : parseFloat(oldDep.DepositAmount);
             await connection.query(
                 'UPDATE credit_purchases SET AmountPaid = GREATEST(0, AmountPaid - ?) WHERE id = ?',
-                [parseFloat(oldDep.DepositAmount).toFixed(2), oldDep.AppliedToCreditId]
+                [oldApplied.toFixed(2), oldDep.AppliedToCreditId]
             );
             await updateCreditStatus(connection, oldDep.AppliedToCreditId);
         }
 
-        // Delete old auto-wallet overflow
-        if (oldDep.VendorId) {
-            await connection.query(
-                "DELETE FROM vendor_wallet WHERE VendorId = ? AND Notes LIKE ? AND DepositDate = ?",
-                [oldDep.VendorId, `%Auto-wallet overflow%on Purchase ${oldDep.PurchaseId}%`, oldDep.DepositDate]
-            );
-            await syncWalletBalance(connection, oldDep.VendorId);
+        // Delete old auto-wallet overflow and its ledger row
+        for (const ov of oldOverflows) {
+            await connection.query('DELETE FROM vendor_ledger WHERE ReferenceId = ? AND TransactionType = "Wallet Deposit"', [ov.id]);
+            await connection.query('DELETE FROM vendor_wallet WHERE id = ?', [ov.id]);
+        }
+        if (oldDep.VendorId) await syncWalletBalance(connection, oldDep.VendorId);
+
+        // Delete old vendor_ledger & bank_ledger rows for this deposit
+        await connection.query('DELETE FROM vendor_ledger WHERE ReferenceId = ? AND TransactionType = "Purchase Deposit"', [depId]);
+        const [oldBankRows] = await connection.query('SELECT PaymentMethodId FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Vendor Payment"', [depId]);
+        await connection.query('DELETE FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Vendor Payment"', [depId]);
+        for (const ob of oldBankRows) {
+            await recalculateBankLedger(connection, ob.PaymentMethodId);
         }
 
         // Apply new credit impact
@@ -317,9 +507,10 @@ exports.updatePurchaseDeposit = async (req, res) => {
         const custId = VendorId || purchase.VendorId;
         const amount = parseFloat(DepositAmount);
         const pmIds = Array.isArray(PaymentMethodIds) ? PaymentMethodIds : (PaymentMethodIds ? [PaymentMethodIds] : []);
+        const txDate = combineDateWithCurrentTime(DepositDate);
 
         const [[credit]] = await connection.query(
-            'SELECT * FROM credit_purchases WHERE PurchaseId = ? AND Status != "Settled"',
+            'SELECT * FROM credit_purchases WHERE PurchaseId = ? AND Status != "Settled" FOR UPDATE',
             [PurchaseId]
         );
 
@@ -349,27 +540,77 @@ exports.updatePurchaseDeposit = async (req, res) => {
         // Update deposit record
         await connection.query(`
             UPDATE purchase_deposits 
-            SET PurchaseId = ?, VendorId = ?, DepositAmount = ?, AppliedToCreditId = ?, BankName = NULL, PaymentMethodIds = ?, ReferenceNo = ?, DepositDate = ?, Notes = ?
+            SET PurchaseId = ?, VendorId = ?, DepositAmount = ?, AppliedAmount = ?, AppliedToCreditId = ?, BankName = NULL, PaymentMethodIds = ?, ReferenceNo = ?, DepositDate = ?, Notes = ?
             WHERE id = ?
-        `, [PurchaseId, custId || null, amount.toFixed(2), appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, combineDateWithCurrentTime(DepositDate), Notes || null, depId]);
+        `, [PurchaseId, custId || null, amount.toFixed(2), appliedCreditId ? appliedAmount.toFixed(2) : null, appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, txDate, Notes || null, depId]);
 
         // Record new overflow if applicable
         if (overflowAmount > 0 && custId) {
             const walId = await nextId(connection, 'vendor_wallet', 'VWL-');
             await connection.query(`
-                INSERT INTO vendor_wallet (id, VendorId, DepositAmount, UsedAmount, AvailableBalance, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
-                VALUES (?, ?, ?, 0, ?, NULL, ?, ?, ?, ?)
+                INSERT INTO vendor_wallet (id, VendorId, DepositAmount, UsedAmount, AvailableBalance, SourceDepositId, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
+                VALUES (?, ?, ?, 0, ?, ?, NULL, ?, ?, ?, ?)
             `, [
                 walId,
                 custId,
                 overflowAmount.toFixed(2),
                 overflowAmount.toFixed(2),
+                depId,
                 JSON.stringify(pmIds),
                 ReferenceNo || null,
-                combineDateWithCurrentTime(DepositDate),
+                txDate,
                 `Auto-wallet overflow from excess deposit on Purchase ${PurchaseId}`
             ]);
             await syncWalletBalance(connection, custId);
+
+            await recordVendorLedgerEntry(connection, {
+                VendorId: custId,
+                TransactionType: 'Wallet Deposit',
+                ReferenceId: walId,
+                Detail: `Auto-overflow on purchase ${PurchaseId}`,
+                Amount: overflowAmount,
+                Flow: 'Info',
+                TransactionDate: txDate
+            });
+        }
+
+        if (custId && amount > 0) {
+            await recordVendorLedgerEntry(connection, {
+                VendorId: custId,
+                TransactionType: 'Purchase Deposit',
+                ReferenceId: depId,
+                Detail: (ReferenceNo || '') + (Notes ? ` ${Notes}` : ''),
+                Amount: amount,
+                Flow: 'Credit',
+                TransactionDate: txDate
+            });
+            await recalculateVendorLedger(connection, custId);
+        }
+        if (oldDep.VendorId && oldDep.VendorId !== custId) {
+            await recalculateVendorLedger(connection, oldDep.VendorId);
+        }
+
+        if (pmIds && pmIds.length > 0 && amount > 0) {
+            let venName = 'Supplier';
+            if (custId) {
+                const [[v]] = await connection.query('SELECT name FROM vendors WHERE id = ?', [custId]);
+                if (v) venName = v.name;
+            }
+            await recordBankLedgerEntry(connection, {
+                PaymentMethodId: pmIds[0],
+                TransactionType: 'Vendor Payment',
+                ReferenceId: depId,
+                Description: `Payment to ${venName} for Purchase ${PurchaseId}${Notes ? ' - ' + Notes : ''}`,
+                Amount: amount,
+                DebitAmount: 0,
+                CreditAmount: amount,
+                Flow: 'Credit',
+                CounterpartyName: venName,
+                CounterpartyAccount: ReferenceNo || null,
+                Category: 'Vendor Payment',
+                UserId: req.user?.id || null,
+                TransactionDate: txDate
+            });
         }
 
         await connection.commit();
@@ -389,26 +630,40 @@ exports.deletePurchaseDeposit = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [[dep]] = await connection.query('SELECT * FROM purchase_deposits WHERE id = ?', [depId]);
+        const [[dep]] = await connection.query('SELECT * FROM purchase_deposits WHERE id = ? FOR UPDATE', [depId]);
         if (!dep) throw new Error('Deposit not found');
 
-        // Reverse credit impact
+        // Check linked overflow wallet rows (block if already spent)
+        const [linkedOverflows] = await connection.query(
+            'SELECT id, UsedAmount FROM vendor_wallet WHERE SourceDepositId = ? OR (SourceDepositId IS NULL AND VendorId = ? AND Notes LIKE ? AND DepositDate = ?) FOR UPDATE',
+            [depId, dep.VendorId, `%Auto-wallet overflow%on Purchase ${dep.PurchaseId}%`, dep.DepositDate]
+        );
+        for (const ov of linkedOverflows) {
+            if (parseFloat(ov.UsedAmount || 0) > 0) {
+                await connection.rollback();
+                return res.status(400).json({ error: `Cannot void deposit because its overflow wallet credit (${ov.id}) has already been used.` });
+            }
+        }
+
+        // Reverse credit impact using exact AppliedAmount
         if (dep.AppliedToCreditId) {
+            await connection.query('SELECT id FROM credit_purchases WHERE id = ? FOR UPDATE', [dep.AppliedToCreditId]);
+            const appliedAmt = dep.AppliedAmount !== null && dep.AppliedAmount !== undefined
+                ? parseFloat(dep.AppliedAmount)
+                : parseFloat(dep.DepositAmount);
             await connection.query(
                 'UPDATE credit_purchases SET AmountPaid = GREATEST(0, AmountPaid - ?) WHERE id = ?',
-                [parseFloat(dep.DepositAmount).toFixed(2), dep.AppliedToCreditId]
+                [appliedAmt.toFixed(2), dep.AppliedToCreditId]
             );
             await updateCreditStatus(connection, dep.AppliedToCreditId);
         }
 
-        // Delete auto-wallet overflow
-        if (dep.VendorId) {
-            await connection.query(
-                "DELETE FROM vendor_wallet WHERE VendorId = ? AND Notes LIKE ? AND DepositDate = ?",
-                [dep.VendorId, `%Auto-wallet overflow%on Purchase ${dep.PurchaseId}%`, dep.DepositDate]
-            );
-            await syncWalletBalance(connection, dep.VendorId);
+        // Delete linked overflow wallet rows & their ledger entries
+        for (const ov of linkedOverflows) {
+            await connection.query('DELETE FROM vendor_ledger WHERE ReferenceId = ? AND TransactionType = "Wallet Deposit"', [ov.id]);
+            await connection.query('DELETE FROM vendor_wallet WHERE id = ?', [ov.id]);
         }
+        if (dep.VendorId) await syncWalletBalance(connection, dep.VendorId);
 
         await connection.query('DELETE FROM purchase_deposits WHERE id = ?', [depId]);
 
@@ -490,11 +745,12 @@ exports.updateVendorWalletDeposit = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [[wallet]] = await connection.query('SELECT * FROM vendor_wallet WHERE id = ?', [walId]);
+        const [[wallet]] = await connection.query('SELECT * FROM vendor_wallet WHERE id = ? FOR UPDATE', [walId]);
         if (!wallet) throw new Error('Wallet deposit not found');
 
         if (parseFloat(wallet.UsedAmount) > 0) {
-            throw new Error('This wallet deposit cannot be edited because some or all of it has already been applied/used.');
+            await connection.rollback();
+            return res.status(400).json({ error: 'This wallet deposit cannot be edited because some or all of it has already been applied/used.' });
         }
 
         const amount = parseFloat(DepositAmount);
@@ -524,11 +780,12 @@ exports.deleteVendorWalletDeposit = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [[wallet]] = await connection.query('SELECT * FROM vendor_wallet WHERE id = ?', [walId]);
+        const [[wallet]] = await connection.query('SELECT * FROM vendor_wallet WHERE id = ? FOR UPDATE', [walId]);
         if (!wallet) throw new Error('Wallet deposit not found');
 
         if (parseFloat(wallet.UsedAmount) > 0) {
-            throw new Error('This wallet deposit cannot be deleted because some or all of it has already been applied/used.');
+            await connection.rollback();
+            return res.status(400).json({ error: 'This wallet deposit cannot be deleted because some or all of it has already been applied/used.' });
         }
 
         await connection.query('DELETE FROM vendor_wallet WHERE id = ?', [walId]);
@@ -558,19 +815,22 @@ exports.applyVendorWalletBalance = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        // Verify credit purchase exists by PurchaseId
+        // Verify credit purchase exists by id (CRP-*) OR PurchaseId (PUR-*) with FOR UPDATE lock
         const [[credit]] = await connection.query(
-            'SELECT * FROM credit_purchases WHERE PurchaseId = ? AND VendorId = ? AND Status != "Settled"',
-            [CreditPurchaseId, VendorId]
+            'SELECT * FROM credit_purchases WHERE (id = ? OR PurchaseId = ?) AND VendorId = ? AND Status != "Settled" FOR UPDATE',
+            [CreditPurchaseId, CreditPurchaseId, VendorId]
         );
-        if (!credit) throw new Error('No active credit purchase found for this vendor.');
+        if (!credit) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'No active credit purchase found for this vendor.' });
+        }
 
         const remaining = parseFloat(credit.RemainingAmount);
         const amountToApply = Math.min(parseFloat(AmountToApply), remaining);
 
-        // Fetch available wallet pre-deposits
+        // Fetch available wallet pre-deposits with FOR UPDATE lock
         const [wallets] = await connection.query(
-            'SELECT * FROM vendor_wallet WHERE VendorId = ? AND AvailableBalance > 0 ORDER BY DepositDate ASC, CreatedAt ASC',
+            'SELECT * FROM vendor_wallet WHERE VendorId = ? AND AvailableBalance > 0 ORDER BY DepositDate ASC, CreatedAt ASC FOR UPDATE',
             [VendorId]
         );
 

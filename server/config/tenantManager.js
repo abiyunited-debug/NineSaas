@@ -125,6 +125,39 @@ async function getTenantPool(dbName) {
     return pool;
 }
 
+const SYSTEM_SCHEMAS = new Set(['mysql', 'information_schema', 'performance_schema', 'sys']);
+
+/**
+ * Validate a database name before any destructive operation (e.g. DROP DATABASE).
+ * Prevents dropping master_db or MySQL system schemas.
+ */
+function validateSafeTenantDbName(dbName) {
+    const clean = String(dbName || '').trim();
+    if (!/^[a-zA-Z0-9_]{3,64}$/.test(clean)) {
+        return { ok: false, reason: `Invalid database name format: '${clean}'` };
+    }
+    if (clean.toLowerCase() === masterDbName.toLowerCase()) {
+        return { ok: false, reason: `Refusing to drop master database '${masterDbName}'.` };
+    }
+    if (SYSTEM_SCHEMAS.has(clean.toLowerCase())) {
+        return { ok: false, reason: `Refusing to drop protected MySQL system schema '${clean}'.` };
+    }
+    return { ok: true, dbName: clean };
+}
+
+/**
+ * Close and remove a cached tenant pool so no open handles block DROP DATABASE or leak connections.
+ */
+async function closeTenantPool(dbName) {
+    if (!dbName) return;
+    const item = tenantPools.get(dbName);
+    if (item) {
+        tenantPools.delete(dbName);
+        await item.pool.end().catch(() => {});
+        console.log(`[TENANT POOL CLOSED] Closed pool for ${dbName}.`);
+    }
+}
+
 /**
  * Periodically evict idle tenant pools (older than 10 minutes) to avoid connection leaks on cPanel.
  */
@@ -154,13 +187,16 @@ async function ensureTenantAppsTable() {
                 tenant_id INT NOT NULL,
                 app_type VARCHAR(30) NOT NULL,
                 db_name VARCHAR(120) NOT NULL,
-                status ENUM('active','disabled') NOT NULL DEFAULT 'active',
+                status ENUM('pending','active','disabled') NOT NULL DEFAULT 'active',
+                provisioned_at TIMESTAMP NULL DEFAULT NULL,
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (id),
                 UNIQUE KEY uk_tenant_app (tenant_id, app_type),
                 KEY idx_ta_tenant (tenant_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         `);
+        await masterPool.query("ALTER TABLE tenant_apps MODIFY COLUMN status ENUM('pending','active','disabled') NOT NULL DEFAULT 'active'").catch(() => {});
+        await masterPool.query('ALTER TABLE tenant_apps ADD COLUMN provisioned_at TIMESTAMP NULL DEFAULT NULL').catch(() => {});
         await masterPool.query(`
             INSERT IGNORE INTO tenant_apps (tenant_id, app_type, db_name, status)
             SELECT id, COALESCE(NULLIF(app_type, ''), 'inventory'), db_name, 'active'
@@ -215,6 +251,8 @@ module.exports = {
     asyncLocalStorage,
     masterPool,
     getTenantPool,
+    closeTenantPool,
+    validateSafeTenantDbName,
     tenantPools,
     tenantCache,
     invalidateTenantCache,

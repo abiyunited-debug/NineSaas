@@ -215,7 +215,7 @@ exports.addCreditPayment = async (req, res) => {
         await connection.beginTransaction();
 
         const [[credit]] = await connection.query(
-            'SELECT RemainingAmount, Status, CustomerId FROM credit_sales WHERE id = ?', [creditId]
+            'SELECT RemainingAmount, Status, CustomerId FROM credit_sales WHERE id = ? FOR UPDATE', [creditId]
         );
         if (!credit) throw new Error('Credit sale not found');
         if (credit.Status === 'Settled') throw new Error('This credit sale is already fully settled');
@@ -400,9 +400,9 @@ exports.addSaleDeposit = async (req, res) => {
         const amount = parseFloat(DepositAmount);
         const pmIds = Array.isArray(PaymentMethodIds) ? PaymentMethodIds : (PaymentMethodIds ? [PaymentMethodIds] : []);
 
-        // Check if this sale has a credit record
+        // Check if this sale has a credit record (row-locked to prevent concurrent over-application)
         const [[credit]] = await connection.query(
-            'SELECT id, RemainingAmount, Status FROM credit_sales WHERE SalesId = ?', [SalesId]
+            'SELECT id, RemainingAmount, Status FROM credit_sales WHERE SalesId = ? FOR UPDATE', [SalesId]
         );
 
         let appliedCreditId = null;
@@ -429,19 +429,21 @@ exports.addSaleDeposit = async (req, res) => {
             appliedAmount = 0;
         }
 
-        // Save sale deposit
-        await connection.query(`
-            INSERT INTO sale_deposits (id, SalesId, CustomerId, DepositAmount, AppliedToCreditId, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
-            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
-        `, [depId, SalesId, custId || null, amount.toFixed(2), appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, combineDateWithCurrentTime(DepositDate), Notes || null]);
+        const depDateObj = combineDateWithCurrentTime(DepositDate);
 
-        // If there's overflow, deposit the remaining excess to the customer's wallet
+        // Save sale deposit with exact AppliedAmount
+        await connection.query(`
+            INSERT INTO sale_deposits (id, SalesId, CustomerId, DepositAmount, AppliedAmount, AppliedToCreditId, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+        `, [depId, SalesId, custId || null, amount.toFixed(2), appliedAmount.toFixed(2), appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, depDateObj, Notes || null]);
+
+        // If there's overflow, deposit the remaining excess to the customer's wallet linked via SourceDepositId
         let walId = null;
         if (overflowAmount > 0 && custId) {
             walId = await nextId(connection, 'customer_wallet', 'WAL-');
             await connection.query(`
-                INSERT INTO customer_wallet (id, CustomerId, DepositAmount, UsedAmount, AvailableBalance, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
-                VALUES (?, ?, ?, 0, ?, NULL, ?, ?, ?, ?)
+                INSERT INTO customer_wallet (id, CustomerId, DepositAmount, UsedAmount, AvailableBalance, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes, SourceDepositId)
+                VALUES (?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?)
             `, [
                 walId,
                 custId,
@@ -449,18 +451,21 @@ exports.addSaleDeposit = async (req, res) => {
                 overflowAmount.toFixed(2),
                 JSON.stringify(pmIds),
                 ReferenceNo || null,
-                combineDateWithCurrentTime(DepositDate),
-                `Auto-wallet overflow from excess deposit on Sale ${SalesId}`
+                depDateObj,
+                `Auto-wallet overflow from excess deposit on Sale ${SalesId}`,
+                depId
             ]);
+
+            await syncWalletBalance(connection, custId);
 
             await recordCustomerLedgerEntry(connection, {
                 CustomerId: custId,
                 TransactionType: 'Wallet Deposit',
                 ReferenceId: walId,
-                Detail: `Auto-overflow on sale ${SalesId}`,
+                Detail: `Auto-overflow on sale ${SalesId} (${depId})`,
                 Amount: overflowAmount,
                 Flow: 'Info',
-                TransactionDate: combineDateWithCurrentTime(DepositDate)
+                TransactionDate: depDateObj
             });
         }
 
@@ -472,7 +477,30 @@ exports.addSaleDeposit = async (req, res) => {
                 Detail: (ReferenceNo || '') + (Notes ? ` ${Notes}` : ''),
                 Amount: amount,
                 Flow: 'Credit',
-                TransactionDate: combineDateWithCurrentTime(DepositDate)
+                TransactionDate: depDateObj
+            });
+        }
+
+        if (pmIds.length > 0 && pmIds[0]) {
+            let custName = 'Customer';
+            if (custId) {
+                const [[c]] = await connection.query('SELECT name FROM customers WHERE id = ?', [custId]);
+                if (c) custName = c.name;
+            }
+            await recordBankLedgerEntry(connection, {
+                PaymentMethodId: pmIds[0],
+                TransactionType: 'Customer Payment',
+                ReferenceId: depId,
+                Description: `Sale deposit on ${SalesId}${ReferenceNo ? ' - ' + ReferenceNo : ''}`,
+                Amount: amount,
+                DebitAmount: amount,
+                CreditAmount: 0,
+                Flow: 'Debit',
+                CounterpartyName: custName,
+                CounterpartyAccount: ReferenceNo || null,
+                Category: 'Credit Collection',
+                UserId: req.user?.id || null,
+                TransactionDate: depDateObj
             });
         }
 
@@ -504,43 +532,63 @@ exports.updateSaleDeposit = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        // 1. Get existing deposit
-        const [[oldDep]] = await connection.query('SELECT * FROM sale_deposits WHERE id = ?', [depId]);
+        // 1. Get existing deposit (row-locked)
+        const [[oldDep]] = await connection.query('SELECT * FROM sale_deposits WHERE id = ? FOR UPDATE', [depId]);
         if (!oldDep) throw new Error('Deposit record not found');
 
-        // 2. Revert old credit payment allocation
+        // 2. Check linked overflow wallet rows BEFORE mutating — block if already spent
+        const [linkedWallets] = await connection.query(
+            `SELECT id, UsedAmount FROM customer_wallet
+             WHERE SourceDepositId = ?
+                OR (SourceDepositId IS NULL AND CustomerId = ? AND Notes LIKE ? AND DepositDate = ?)
+             FOR UPDATE`,
+            [depId, oldDep.CustomerId, `%Auto-wallet overflow%on Sale ${oldDep.SalesId}%`, oldDep.DepositDate]
+        );
+        if (linkedWallets.some(w => parseFloat(w.UsedAmount || 0) > 0)) {
+            await connection.rollback();
+            return res.status(400).json({ error: 'Cannot edit deposit: its overflow wallet funds have already been spent.' });
+        }
+
+        // 3. Revert old credit payment allocation using exact AppliedAmount
         if (oldDep.AppliedToCreditId) {
-            // Find old credit and subtract old amount (or old remaining amount applied)
-            const [[oldCredit]] = await connection.query('SELECT TotalAmount, AmountPaid FROM credit_sales WHERE id = ?', [oldDep.AppliedToCreditId]);
+            const [[oldCredit]] = await connection.query('SELECT TotalAmount, AmountPaid FROM credit_sales WHERE id = ? FOR UPDATE', [oldDep.AppliedToCreditId]);
             if (oldCredit) {
-                // Determine how much of the old deposit was actually applied
-                // Since old appliedCreditId was saved, the applied amount was either the total old deposit or the credit remaining at that time
-                // A safe way is to subtract the old total deposit amount, but cap it at AmountPaid
-                const oldApplied = Math.min(parseFloat(oldDep.DepositAmount), parseFloat(oldCredit.AmountPaid));
+                const prevApplied = oldDep.AppliedAmount !== null && oldDep.AppliedAmount !== undefined
+                    ? parseFloat(oldDep.AppliedAmount)
+                    : parseFloat(oldDep.DepositAmount);
+                const toSubtract = Math.min(prevApplied, parseFloat(oldCredit.AmountPaid));
                 await connection.query(
                     'UPDATE credit_sales SET AmountPaid = GREATEST(0, AmountPaid - ?) WHERE id = ?',
-                    [oldApplied.toFixed(2), oldDep.AppliedToCreditId]
+                    [toSubtract.toFixed(2), oldDep.AppliedToCreditId]
                 );
                 await updateCreditStatus(connection, oldDep.AppliedToCreditId);
             }
         }
 
-        // 3. Remove old auto-overflow wallet records if any
-        await connection.query(
-            "DELETE FROM customer_wallet WHERE CustomerId = ? AND Notes LIKE ? AND DepositDate = ?",
-            [oldDep.CustomerId, `%Auto-wallet overflow%on Sale ${oldDep.SalesId}%`, oldDep.DepositDate]
-        );
+        // 4. Delete old overflow wallet rows and their ledger rows
+        for (const lw of linkedWallets) {
+            await connection.query('DELETE FROM customer_wallet WHERE id = ?', [lw.id]);
+            await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType = "Wallet Deposit"', [lw.id]);
+        }
+        await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType = "Sale Deposit"', [depId]);
 
-        // 4. Calculate new allocation
+        const [oldBankRows] = await connection.query('SELECT PaymentMethodId FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Customer Payment"', [depId]);
+        await connection.query('DELETE FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Customer Payment"', [depId]);
+        for (const ob of oldBankRows) {
+            await recalculateBankLedger(connection, ob.PaymentMethodId);
+        }
+
+        // 5. Calculate new allocation
         const [[sale]] = await connection.query('SELECT ID, CustomerId from sales WHERE ID = ?', [SalesId]);
         if (!sale) throw new Error(`Sale ${SalesId} not found`);
 
         const custId = CustomerId || sale.CustomerId;
         const amount = parseFloat(DepositAmount);
         const pmIds = Array.isArray(PaymentMethodIds) ? PaymentMethodIds : (PaymentMethodIds ? [PaymentMethodIds] : []);
+        const depDateObj = combineDateWithCurrentTime(DepositDate);
 
         const [[credit]] = await connection.query(
-            'SELECT id, RemainingAmount, Status FROM credit_sales WHERE SalesId = ?', [SalesId]
+            'SELECT id, RemainingAmount, Status FROM credit_sales WHERE SalesId = ? FOR UPDATE', [SalesId]
         );
 
         let appliedCreditId = null;
@@ -566,19 +614,19 @@ exports.updateSaleDeposit = async (req, res) => {
             appliedAmount = 0;
         }
 
-        // 5. Update deposit record
+        // 6. Update deposit record with AppliedAmount
         await connection.query(`
             UPDATE sale_deposits 
-            SET SalesId = ?, CustomerId = ?, DepositAmount = ?, AppliedToCreditId = ?, BankName = NULL, PaymentMethodIds = ?, ReferenceNo = ?, DepositDate = ?, Notes = ?
+            SET SalesId = ?, CustomerId = ?, DepositAmount = ?, AppliedAmount = ?, AppliedToCreditId = ?, BankName = NULL, PaymentMethodIds = ?, ReferenceNo = ?, DepositDate = ?, Notes = ?
             WHERE id = ?
-        `, [SalesId, custId || null, amount.toFixed(2), appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, combineDateWithCurrentTime(DepositDate), Notes || null, depId]);
+        `, [SalesId, custId || null, amount.toFixed(2), appliedAmount.toFixed(2), appliedCreditId, JSON.stringify(pmIds), ReferenceNo || null, depDateObj, Notes || null, depId]);
 
-        // 6. Record new overflow if applicable
+        // 7. Record new overflow & ledger rows
         if (overflowAmount > 0 && custId) {
             const walId = await nextId(connection, 'customer_wallet', 'WAL-');
             await connection.query(`
-                INSERT INTO customer_wallet (id, CustomerId, DepositAmount, UsedAmount, AvailableBalance, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes)
-                VALUES (?, ?, ?, 0, ?, NULL, ?, ?, ?, ?)
+                INSERT INTO customer_wallet (id, CustomerId, DepositAmount, UsedAmount, AvailableBalance, BankName, PaymentMethodIds, ReferenceNo, DepositDate, Notes, SourceDepositId)
+                VALUES (?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?)
             `, [
                 walId,
                 custId,
@@ -586,9 +634,61 @@ exports.updateSaleDeposit = async (req, res) => {
                 overflowAmount.toFixed(2),
                 JSON.stringify(pmIds),
                 ReferenceNo || null,
-                combineDateWithCurrentTime(DepositDate),
-                `Auto-wallet overflow from excess deposit on Sale ${SalesId}`
+                depDateObj,
+                `Auto-wallet overflow from excess deposit on Sale ${SalesId}`,
+                depId
             ]);
+            await recordCustomerLedgerEntry(connection, {
+                CustomerId: custId,
+                TransactionType: 'Wallet Deposit',
+                ReferenceId: walId,
+                Detail: `Auto-overflow on sale ${SalesId} (${depId})`,
+                Amount: overflowAmount,
+                Flow: 'Info',
+                TransactionDate: depDateObj
+            });
+        }
+
+        if (custId && amount > 0) {
+            await recordCustomerLedgerEntry(connection, {
+                CustomerId: custId,
+                TransactionType: 'Sale Deposit',
+                ReferenceId: depId,
+                Detail: (ReferenceNo || '') + (Notes ? ` ${Notes}` : ''),
+                Amount: amount,
+                Flow: 'Credit',
+                TransactionDate: depDateObj
+            });
+            await recalculateCustomerLedger(connection, custId);
+            await syncWalletBalance(connection, custId);
+        }
+        if (oldDep.CustomerId && String(oldDep.CustomerId) !== String(custId || '')) {
+            await recalculateCustomerLedger(connection, oldDep.CustomerId);
+            await syncWalletBalance(connection, oldDep.CustomerId);
+        }
+
+        if (pmIds.length > 0 && pmIds[0]) {
+            let custName = 'Customer';
+            if (custId) {
+                const [[c]] = await connection.query('SELECT name FROM customers WHERE id = ?', [custId]);
+                if (c) custName = c.name;
+            }
+            await recordBankLedgerEntry(connection, {
+                PaymentMethodId: pmIds[0],
+                TransactionType: 'Customer Payment',
+                ReferenceId: depId,
+                Description: `Sale deposit on ${SalesId}${ReferenceNo ? ' - ' + ReferenceNo : ''}`,
+                Amount: amount,
+                DebitAmount: amount,
+                CreditAmount: 0,
+                Flow: 'Debit',
+                CounterpartyName: custName,
+                CounterpartyAccount: ReferenceNo || null,
+                Category: 'Credit Collection',
+                UserId: req.user?.id || null,
+                TransactionDate: depDateObj
+            });
+            await recalculateBankLedger(connection, pmIds[0]);
         }
 
         await connection.commit();
@@ -608,24 +708,52 @@ exports.deleteSaleDeposit = async (req, res) => {
         await connection.beginTransaction();
 
         const [[dep]] = await connection.query(
-            'SELECT * FROM sale_deposits WHERE id = ?', [req.params.depId]
+            'SELECT * FROM sale_deposits WHERE id = ? FOR UPDATE', [req.params.depId]
         );
         if (!dep) throw new Error('Deposit not found');
 
-        // Reverse credit application
+        // Guard against deleting a deposit whose overflow wallet funds were already spent
+        const [linkedWallets] = await connection.query(
+            `SELECT id, UsedAmount FROM customer_wallet
+             WHERE SourceDepositId = ?
+                OR (SourceDepositId IS NULL AND CustomerId = ? AND Notes LIKE ? AND DepositDate = ?)
+             FOR UPDATE`,
+            [dep.id, dep.CustomerId, `%Auto-wallet overflow%on Sale ${dep.SalesId}%`, dep.DepositDate]
+        );
+        if (linkedWallets.some(w => parseFloat(w.UsedAmount || 0) > 0)) {
+            await connection.rollback();
+            return res.status(400).json({ error: 'Cannot void deposit: its overflow wallet funds have already been applied to another invoice.' });
+        }
+
+        // Reverse exact credit application (AppliedAmount, not blind DepositAmount)
         if (dep.AppliedToCreditId) {
+            const appliedToReverse = dep.AppliedAmount !== null && dep.AppliedAmount !== undefined
+                ? parseFloat(dep.AppliedAmount)
+                : parseFloat(dep.DepositAmount);
             await connection.query(
                 'UPDATE credit_sales SET AmountPaid = GREATEST(0, AmountPaid - ?) WHERE id = ?',
-                [parseFloat(dep.DepositAmount), dep.AppliedToCreditId]
+                [appliedToReverse.toFixed(2), dep.AppliedToCreditId]
             );
             await updateCreditStatus(connection, dep.AppliedToCreditId);
         }
 
+        for (const lw of linkedWallets) {
+            await connection.query('DELETE FROM customer_wallet WHERE id = ?', [lw.id]);
+            await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType = "Wallet Deposit"', [lw.id]);
+        }
+
         await connection.query('DELETE FROM sale_deposits WHERE id = ?', [req.params.depId]);
+
+        const [oldBankRows] = await connection.query('SELECT PaymentMethodId FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Customer Payment"', [req.params.depId]);
+        await connection.query('DELETE FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Customer Payment"', [req.params.depId]);
+        for (const ob of oldBankRows) {
+            await recalculateBankLedger(connection, ob.PaymentMethodId);
+        }
 
         if (dep.CustomerId) {
             await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType = "Sale Deposit"', [req.params.depId]);
             await recalculateCustomerLedger(connection, dep.CustomerId);
+            await syncWalletBalance(connection, dep.CustomerId);
         }
 
         await connection.commit();
@@ -792,14 +920,14 @@ exports.applyWalletToCredit = async (req, res) => {
         await connection.beginTransaction();
 
         const [[wallet]] = await connection.query(
-            'SELECT * FROM customer_wallet WHERE id = ?', [walId]
+            'SELECT * FROM customer_wallet WHERE id = ? FOR UPDATE', [walId]
         );
         if (!wallet) throw new Error('Wallet deposit not found');
         if (parseFloat(wallet.AvailableBalance) < amount)
             throw new Error(`Insufficient wallet balance. Available: ${wallet.AvailableBalance}`);
 
         const [[credit]] = await connection.query(
-            'SELECT * FROM credit_sales WHERE id = ?', [CreditSaleId]
+            'SELECT * FROM credit_sales WHERE id = ? FOR UPDATE', [CreditSaleId]
         );
         if (!credit) throw new Error('Credit sale not found');
         if (credit.Status === 'Settled') throw new Error('Credit sale is already settled');
@@ -864,7 +992,7 @@ exports.applyBalanceToCredit = async (req, res) => {
         await connection.beginTransaction();
 
         const [[credit]] = await connection.query(
-            'SELECT * FROM credit_sales WHERE id = ?', [CreditSaleId]
+            'SELECT * FROM credit_sales WHERE id = ? FOR UPDATE', [CreditSaleId]
         );
         if (!credit) throw new Error('Credit sale not found');
         if (credit.Status === 'Settled') throw new Error('Credit sale is already settled');
@@ -872,9 +1000,9 @@ exports.applyBalanceToCredit = async (req, res) => {
             throw new Error(`Amount exceeds remaining credit balance of ${credit.RemainingAmount}`);
         }
 
-        // Fetch wallet deposits with available balance, ordered by oldest first (FIFO)
+        // Fetch wallet deposits with available balance, ordered by oldest first (FIFO, row-locked)
         const [wallets] = await connection.query(
-            'SELECT * FROM customer_wallet WHERE CustomerId = ? AND AvailableBalance > 0 ORDER BY DepositDate ASC, CreatedAt ASC',
+            'SELECT * FROM customer_wallet WHERE CustomerId = ? AND AvailableBalance > 0 ORDER BY DepositDate ASC, CreatedAt ASC FOR UPDATE',
             [CustomerId]
         );
 
@@ -943,7 +1071,7 @@ exports.deleteWalletDeposit = async (req, res) => {
         await connection.beginTransaction();
 
         const [[wallet]] = await connection.query(
-            'SELECT * FROM customer_wallet WHERE id = ?', [req.params.walId]
+            'SELECT * FROM customer_wallet WHERE id = ? FOR UPDATE', [req.params.walId]
         );
         if (!wallet) throw new Error('Wallet deposit not found');
 
@@ -1012,13 +1140,14 @@ exports.getCreditSummary = async (req, res) => {
 exports.getCustomerLedger = async (req, res) => {
     try {
         const { customerId } = req.params;
+        const { startDate, endDate } = req.query;
 
-        // 1. Fetch Summary Stats
+        // 1. Fetch Summary Stats (using SourceDepositId IS NULL to exclude auto-overflow double counts)
         const [[stats]] = await db.query(`
             SELECT 
                 (SELECT COALESCE(SUM(TotalPrice), 0) FROM sales WHERE CustomerId = ?) as totalPurchased,
                 (SELECT COALESCE(SUM(DepositAmount), 0) FROM sale_deposits WHERE CustomerId = ?) as saleDeposits,
-                (SELECT COALESCE(SUM(DepositAmount), 0) FROM customer_wallet WHERE CustomerId = ? AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')) as standaloneWalletDeposits,
+                (SELECT COALESCE(SUM(DepositAmount), 0) FROM customer_wallet WHERE CustomerId = ? AND SourceDepositId IS NULL AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')) as standaloneWalletDeposits,
                 (SELECT COALESCE(SUM(cp.AmountPaid), 0) FROM credit_payments cp JOIN credit_sales cs ON cp.CreditSaleId = cs.id WHERE cs.CustomerId = ?) as directPayments,
                 (SELECT COALESCE(SUM(RemainingAmount), 0) FROM credit_sales WHERE CustomerId = ? AND Status != 'Settled') as creditBalance,
                 (SELECT COALESCE(SUM(AvailableBalance), 0) FROM customer_wallet WHERE CustomerId = ?) as walletBalance
@@ -1028,13 +1157,28 @@ exports.getCustomerLedger = async (req, res) => {
         const totalDeposited = parseFloat(stats.saleDeposits || 0) + parseFloat(stats.standaloneWalletDeposits || 0) + parseFloat(stats.directPayments || 0);
         const netBalance = totalPurchased - totalDeposited;
 
-        // 2. Read directly from physical customer_ledger table
-        const [ledgerRows] = await db.query(`
+        // 2. Compute Opening Balance strictly before startDate (if provided)
+        let openingBalance = 0;
+        if (startDate) {
+            const [[openRow]] = await db.query(`
+                SELECT RunningBalance
+                FROM customer_ledger
+                WHERE CustomerId = ? AND TransactionDate < ?
+                ORDER BY TransactionDate DESC, id DESC
+                LIMIT 1
+            `, [customerId, `${startDate} 00:00:00`]);
+            openingBalance = openRow ? parseFloat(openRow.RunningBalance || 0) : 0;
+        }
+
+        // 3. Read directly from physical customer_ledger table (optionally filtered to [startDate, endDate])
+        let ledgerSql = `
             SELECT 
                 id,
                 TransactionType as type,
                 ReferenceId as refId,
                 Detail as detail,
+                DebitAmount as debitAmount,
+                CreditAmount as creditAmount,
                 Amount as amount,
                 Flow as flow,
                 RunningBalance as runningBalance,
@@ -1043,8 +1187,19 @@ exports.getCustomerLedger = async (req, res) => {
                 DATE_FORMAT(TransactionDate, '%Y-%m-%d') as date
             FROM customer_ledger
             WHERE CustomerId = ?
-            ORDER BY TransactionDate DESC, id DESC
-        `, [customerId]);
+        `;
+        const ledgerParams = [customerId];
+        if (startDate) {
+            ledgerSql += ' AND TransactionDate >= ?';
+            ledgerParams.push(`${startDate} 00:00:00`);
+        }
+        if (endDate) {
+            ledgerSql += ' AND TransactionDate <= ?';
+            ledgerParams.push(`${endDate} 23:59:59`);
+        }
+        ledgerSql += ' ORDER BY TransactionDate ASC, id ASC';
+
+        const [ledgerRows] = await db.query(ledgerSql, ledgerParams);
 
         res.json({
             summary: {
@@ -1054,10 +1209,114 @@ exports.getCustomerLedger = async (req, res) => {
                 creditBalance: parseFloat(stats.creditBalance || 0).toFixed(2),
                 walletBalance: parseFloat(stats.walletBalance || 0).toFixed(2)
             },
+            openingBalance: openingBalance.toFixed(2),
             ledger: ledgerRows
         });
     } catch (e) {
         res.status(500).json({ error: e.message });
+    }
+};
+
+exports.rebuildCustomerLedger = async (req, res) => {
+    let connection;
+    try {
+        const { customerId } = req.params;
+        if (!customerId) return res.status(400).json({ error: 'customerId is required' });
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        await connection.query('DELETE FROM customer_ledger WHERE CustomerId = ?', [customerId]);
+
+        const [salesRows] = await connection.query(
+            'SELECT ID, TotalPrice, Date, FsNumber, RefNumber FROM sales WHERE CustomerId = ? ORDER BY Date ASC',
+            [customerId]
+        );
+        const [depRows] = await connection.query(
+            'SELECT id, SalesId, DepositAmount, DepositDate, ReferenceNo, Notes FROM sale_deposits WHERE CustomerId = ? ORDER BY DepositDate ASC',
+            [customerId]
+        );
+        const [cpRows] = await connection.query(`
+            SELECT cp.id, cp.CreditSaleId, cp.AmountPaid, cp.PaymentDate, cp.Notes
+            FROM credit_payments cp
+            JOIN credit_sales cs ON cp.CreditSaleId = cs.id
+            WHERE cs.CustomerId = ?
+            ORDER BY cp.PaymentDate ASC
+        `, [customerId]);
+        const [walRows] = await connection.query(
+            'SELECT id, DepositAmount, DepositDate, ReferenceNo, Notes, SourceDepositId FROM customer_wallet WHERE CustomerId = ? ORDER BY DepositDate ASC',
+            [customerId]
+        );
+        const [waRows] = await connection.query(`
+            SELECT wa.id, wa.WalletId, wa.CreditSaleId, wa.AmountApplied, wa.AppliedAt
+            FROM wallet_applications wa
+            JOIN customer_wallet cw ON wa.WalletId = cw.id
+            WHERE cw.CustomerId = ?
+            ORDER BY wa.AppliedAt ASC
+        `, [customerId]);
+
+        const events = [
+            ...salesRows.map(s => ({
+                TransactionType: 'Sale',
+                ReferenceId: s.ID,
+                Detail: s.FsNumber ? `FS #${s.FsNumber}` : (s.RefNumber ? `Ref: ${s.RefNumber}` : `Sale ${s.ID}`),
+                Amount: parseFloat(s.TotalPrice) || 0,
+                Flow: 'Debit',
+                TransactionDate: s.Date || new Date()
+            })),
+            ...depRows.map(d => ({
+                TransactionType: 'Sale Deposit',
+                ReferenceId: d.id,
+                Detail: (d.ReferenceNo || `Sale ${d.SalesId}`) + (d.Notes ? ` - ${d.Notes}` : ''),
+                Amount: parseFloat(d.DepositAmount) || 0,
+                Flow: 'Credit',
+                TransactionDate: d.DepositDate || new Date()
+            })),
+            ...cpRows.map(cp => ({
+                TransactionType: 'Credit Payment',
+                ReferenceId: cp.id,
+                Detail: cp.Notes ? `Ref: ${cp.Notes}` : `Payment on ${cp.CreditSaleId}`,
+                Amount: parseFloat(cp.AmountPaid) || 0,
+                Flow: 'Credit',
+                TransactionDate: cp.PaymentDate || new Date()
+            })),
+            ...walRows.map(w => {
+                const isOverflow = Boolean(w.SourceDepositId) || /Auto-wallet overflow/i.test(w.Notes || '');
+                return {
+                    TransactionType: 'Wallet Deposit',
+                    ReferenceId: w.id,
+                    Detail: w.Notes || w.ReferenceNo || 'Wallet top-up',
+                    Amount: parseFloat(w.DepositAmount) || 0,
+                    Flow: isOverflow ? 'Info' : 'Credit',
+                    TransactionDate: w.DepositDate || new Date()
+                };
+            }),
+            ...waRows.map(wa => ({
+                TransactionType: 'Wallet Applied',
+                ReferenceId: String(wa.CreditSaleId),
+                Detail: `Applied from ${wa.WalletId} to ${wa.CreditSaleId}`,
+                Amount: parseFloat(wa.AmountApplied) || 0,
+                Flow: 'Info',
+                TransactionDate: wa.AppliedAt || new Date()
+            }))
+        ];
+
+        events.sort((a, b) => new Date(a.TransactionDate) - new Date(b.TransactionDate));
+
+        for (const ev of events) {
+            await recordCustomerLedgerEntry(connection, { CustomerId: customerId, ...ev });
+        }
+
+        const finalBalance = await recalculateCustomerLedger(connection, customerId);
+        await syncWalletBalance(connection, customerId);
+
+        await connection.commit();
+        res.json({ message: 'Customer ledger rebuilt successfully', entriesCount: events.length, runningBalance: finalBalance });
+    } catch (e) {
+        if (connection) await connection.rollback();
+        res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
     }
 };
 
@@ -1068,10 +1327,13 @@ exports.getCustomerBalances = async (req, res) => {
                 p.id,
                 p.name,
                 p.tin,
+                p.phone1,
                 COALESCE((SELECT SUM(TotalPrice) FROM sales WHERE CustomerId = p.id), 0) as totalPurchased,
                 COALESCE((SELECT SUM(RemainingAmount) FROM credit_sales WHERE CustomerId = p.id AND Status != 'Settled'), 0) as creditBalance,
+                COALESCE((SELECT COUNT(*) FROM credit_sales WHERE CustomerId = p.id AND Status != 'Settled' AND RemainingAmount > 0), 0) as openCreditsCount,
+                COALESCE((SELECT MAX(DATEDIFF(NOW(), CreatedAt)) FROM credit_sales WHERE CustomerId = p.id AND Status != 'Settled' AND RemainingAmount > 0), 0) as oldestCreditDays,
                 COALESCE((SELECT SUM(DepositAmount) FROM sale_deposits WHERE CustomerId = p.id), 0) as saleDeposits,
-                COALESCE((SELECT SUM(DepositAmount) FROM customer_wallet WHERE CustomerId = p.id AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')), 0) as standaloneWalletDeposits,
+                COALESCE((SELECT SUM(DepositAmount) FROM customer_wallet WHERE CustomerId = p.id AND SourceDepositId IS NULL AND (Notes IS NULL OR Notes NOT LIKE '%Auto-wallet overflow%')), 0) as standaloneWalletDeposits,
                 COALESCE((SELECT SUM(cp.AmountPaid) FROM credit_payments cp JOIN credit_sales cs ON cp.CreditSaleId = cs.id WHERE cs.CustomerId = p.id), 0) as directPayments,
                 COALESCE((SELECT SUM(AvailableBalance) FROM customer_wallet WHERE CustomerId = p.id), 0) as walletBalance
             FROM customers p
@@ -1086,9 +1348,12 @@ exports.getCustomerBalances = async (req, res) => {
             return {
                 id: r.id,
                 name: r.name,
-                tin: r.tin || 'N/A',
+                tin: r.tin || '',
+                phone1: r.phone1 || '',
                 totalPurchased: purchased.toFixed(2),
                 creditBalance: parseFloat(r.creditBalance || 0).toFixed(2),
+                openCreditsCount: Number(r.openCreditsCount || 0),
+                oldestCreditDays: Number(r.oldestCreditDays || 0),
                 totalSaleDeposits: parseFloat(r.saleDeposits || 0).toFixed(2),
                 walletBalance: parseFloat(r.walletBalance || 0).toFixed(2),
                 totalDeposited: deposited.toFixed(2),

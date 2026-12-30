@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const { ensureSchemaMigrated } = require('../helpers/schemaMigrationHelper');
 const { recordCustomerLedgerEntry, recalculateCustomerLedger, recordBankLedgerEntry, recalculateBankLedger } = require('../helpers/ledgerHelper');
 
 const combineDateWithCurrentTime = (dateStr) => {
@@ -14,44 +15,150 @@ const combineDateWithCurrentTime = (dateStr) => {
 // --- PAYMENT METHODS ---
 exports.getPaymentMethods = async (req, res) => {
     try {
-        const [rows] = await db.query('SELECT * FROM paymentmethod');
-        res.json(rows);
+        await ensureSchemaMigrated();
+        const [rows] = await db.query(`
+            SELECT pm.*,
+                   COALESCE(COUNT(bl.id), 0) AS ledgerCount
+            FROM paymentmethod pm
+            LEFT JOIN bank_ledger bl ON pm.id = bl.PaymentMethodId
+            GROUP BY pm.id
+            ORDER BY pm.isDefault DESC, pm.name ASC
+        `);
+        res.json((rows || []).map(r => ({
+            ...r,
+            isDefault: Boolean(r.isDefault),
+            ledgerCount: Number(r.ledgerCount || 0)
+        })));
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
 };
 
 exports.createPaymentMethod = async (req, res) => {
+    let connection;
     try {
-        const { name, AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate } = req.body;
+        await ensureSchemaMigrated();
+        const cleanName = String(req.body?.name || '').trim();
+        if (!cleanName) return res.status(400).json({ error: 'Payment method name is required' });
+
+        const { AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate, isDefault } = req.body;
         const openBal = parseFloat(OpeningBalance) || 0;
-        const [result] = await db.query(
-            'INSERT INTO paymentmethod (name, AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate, CurrentBalance) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [name, AccountNo || null, HolderName || null, AccountType || 'Bank', openBal, OpeningBalanceDate || null, openBal]
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [[dup]] = await connection.query(
+            'SELECT id FROM paymentmethod WHERE LOWER(name) = LOWER(?) LIMIT 1',
+            [cleanName]
         );
+        if (dup) {
+            await connection.rollback();
+            return res.status(409).json({ error: `Payment method "${cleanName}" already exists.` });
+        }
+
+        if (isDefault) {
+            await connection.query('UPDATE paymentmethod SET isDefault = 0');
+        }
+
+        const [result] = await connection.query(
+            `INSERT INTO paymentmethod (name, AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate, CurrentBalance, isDefault)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [cleanName, AccountNo || null, HolderName || null, AccountType || 'Bank', openBal, OpeningBalanceDate || null, openBal, isDefault ? 1 : 0]
+        );
+        await connection.commit();
         res.status(201).json({ message: 'Payment method created successfully', id: result.insertId });
     } catch (e) {
+        if (connection) await connection.rollback();
         res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
     }
 };
 
 exports.updatePaymentMethod = async (req, res) => {
+    let connection;
     try {
-        const { name, AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate } = req.body;
-        const openBal = parseFloat(OpeningBalance) || 0;
-        await db.query(
-            'UPDATE paymentmethod SET name=?, AccountNo=?, HolderName=?, AccountType=?, OpeningBalance=?, OpeningBalanceDate=? WHERE id=?',
-            [name, AccountNo || null, HolderName || null, AccountType || 'Bank', openBal, OpeningBalanceDate || null, req.params.id]
+        await ensureSchemaMigrated();
+        const { id } = req.params;
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [[existing]] = await connection.query('SELECT * FROM paymentmethod WHERE id = ? FOR UPDATE', [id]);
+        if (!existing) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'Payment method not found' });
+        }
+
+        const nextName = req.body.name !== undefined ? String(req.body.name || '').trim() : existing.name;
+        if (!nextName) {
+            await connection.rollback();
+            return res.status(400).json({ error: 'Payment method name is required' });
+        }
+
+        const [[dup]] = await connection.query(
+            'SELECT id FROM paymentmethod WHERE LOWER(name) = LOWER(?) AND id <> ? LIMIT 1',
+            [nextName, id]
         );
+        if (dup) {
+            await connection.rollback();
+            return res.status(409).json({ error: `Payment method "${nextName}" already exists.` });
+        }
+
+        // Partial update ONLY explicitly provided metadata — strictly preserve AccountType, OpeningBalance, OpeningBalanceDate, CurrentBalance
+        const nextAccountNo = req.body.AccountNo !== undefined ? (String(req.body.AccountNo || '').trim() || null) : existing.AccountNo;
+        const nextHolderName = req.body.HolderName !== undefined ? (String(req.body.HolderName || '').trim() || null) : existing.HolderName;
+        const nextIsDefault = req.body.isDefault !== undefined ? (req.body.isDefault ? 1 : 0) : (existing.isDefault ? 1 : 0);
+
+        if (nextIsDefault === 1) {
+            await connection.query('UPDATE paymentmethod SET isDefault = 0 WHERE id <> ?', [id]);
+        }
+
+        await connection.query(
+            'UPDATE paymentmethod SET name = ?, AccountNo = ?, HolderName = ?, isDefault = ? WHERE id = ?',
+            [nextName, nextAccountNo, nextHolderName, nextIsDefault, id]
+        );
+
+        await connection.commit();
         res.json({ message: 'Payment method updated successfully' });
     } catch (e) {
+        if (connection) await connection.rollback();
         res.status(500).json({ error: e.message });
+    } finally {
+        if (connection) connection.release();
     }
 };
 
 exports.deletePaymentMethod = async (req, res) => {
     try {
-        await db.query('DELETE FROM paymentmethod WHERE id=?', [req.params.id]);
+        await ensureSchemaMigrated();
+        const { id } = req.params;
+        const [[existing]] = await db.query('SELECT id, name, isDefault FROM paymentmethod WHERE id = ?', [id]);
+        if (!existing) return res.status(404).json({ error: 'Payment method not found' });
+
+        if (existing.isDefault) {
+            return res.status(409).json({ error: 'Cannot delete the default payment method. Set another account as default first.' });
+        }
+
+        const safeCount = async (sql, params) => {
+            try { const [[r]] = await db.query(sql, params); return Number(r?.c || 0); } catch (_) { return 0; }
+        };
+        const likeId = `%${id}%`;
+        const [bl, sl, pr, cp, sd, pd] = await Promise.all([
+            safeCount('SELECT COUNT(*) AS c FROM bank_ledger WHERE PaymentMethodId = ?', [id]),
+            safeCount('SELECT COUNT(*) AS c FROM sales WHERE PaymentMethodId = ?', [id]),
+            safeCount('SELECT COUNT(*) AS c FROM purchase WHERE PaymentMethodId = ?', [id]),
+            safeCount('SELECT COUNT(*) AS c FROM credit_payments WHERE PaymentMethodId = ?', [id]),
+            safeCount('SELECT COUNT(*) AS c FROM sale_deposits WHERE PaymentMethodIds LIKE ?', [likeId]),
+            safeCount('SELECT COUNT(*) AS c FROM purchase_deposits WHERE PaymentMethodIds LIKE ?', [likeId])
+        ]);
+
+        if (bl + sl + pr + cp + sd + pd > 0) {
+            return res.status(409).json({
+                error: 'Cannot delete payment method with existing transactions. Archive or manage it in Bank & Finance instead.'
+            });
+        }
+
+        await db.query('DELETE FROM paymentmethod WHERE id = ?', [id]);
         res.json({ message: 'Payment method deleted successfully' });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -525,8 +632,9 @@ exports.updateSale = async (req, res) => {
             }
         }
 
-        const [saleRow] = await connection.query('SELECT TranId FROM sales WHERE ID = ?', [saleId]);
+        const [saleRow] = await connection.query('SELECT TranId, CustomerId FROM sales WHERE ID = ?', [saleId]);
         const oldTranId = saleRow[0]?.TranId;
+        const oldCustomerId = saleRow[0]?.CustomerId || null;
         const wasFromCommitment = oldTranId && (oldTranId.startsWith('ORD-') || oldTranId.startsWith('PRF-'));
 
         const [oldItems] = await connection.query(`
@@ -793,6 +901,52 @@ exports.updateSale = async (req, res) => {
         // Ensure all associated deposits for this sale are updated to the new customer
         await connection.query('UPDATE sale_deposits SET CustomerId = ? WHERE SalesId = ?', [cleanCustomerId || null, saleId]);
 
+        // Sync physical customer_ledger for this sale & its initial deposit
+        const [saleDepRows] = await connection.query('SELECT id, DepositAmount, DepositDate, ReferenceNo, Notes FROM sale_deposits WHERE SalesId = ?', [saleId]);
+        await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType IN ("Sale", "Sale Deposit")', [saleId]);
+        for (const sd of saleDepRows) {
+            await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType = "Sale Deposit"', [sd.id]);
+        }
+
+        const saleTxDate = combineDateWithCurrentTime(saleDate);
+        if (cleanCustomerId) {
+            await recordCustomerLedgerEntry(connection, {
+                CustomerId: cleanCustomerId,
+                TransactionType: 'Sale',
+                ReferenceId: saleId,
+                Detail: FsNumber ? `FS #${FsNumber}` : (RefNumber ? `Ref: ${RefNumber}` : `Sale ${saleId}`),
+                Amount: parseFloat(TotalPrice) || 0,
+                Flow: 'Debit',
+                TransactionDate: saleTxDate
+            });
+            for (const sd of saleDepRows) {
+                await recordCustomerLedgerEntry(connection, {
+                    CustomerId: cleanCustomerId,
+                    TransactionType: 'Sale Deposit',
+                    ReferenceId: sd.id,
+                    Detail: (sd.ReferenceNo || '') + (sd.Notes ? ` ${sd.Notes}` : ''),
+                    Amount: parseFloat(sd.DepositAmount) || 0,
+                    Flow: 'Credit',
+                    TransactionDate: sd.DepositDate || saleTxDate
+                });
+            }
+            if (saleDepRows.length === 0 && amtPaid > 0 && !isDepositPayment) {
+                await recordCustomerLedgerEntry(connection, {
+                    CustomerId: cleanCustomerId,
+                    TransactionType: 'Sale Deposit',
+                    ReferenceId: saleId,
+                    Detail: BankReferenc ? `Payment (${BankReferenc})` : `Direct payment on ${saleId}`,
+                    Amount: amtPaid,
+                    Flow: 'Credit',
+                    TransactionDate: saleTxDate
+                });
+            }
+            await recalculateCustomerLedger(connection, cleanCustomerId);
+        }
+        if (oldCustomerId && String(oldCustomerId) !== String(cleanCustomerId || '')) {
+            await recalculateCustomerLedger(connection, oldCustomerId);
+        }
+
         // Sync bank_ledger for this sale
         const [oldBankRows] = await connection.query('SELECT PaymentMethodId FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Sale"', [saleId]);
         await connection.query('DELETE FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Sale"', [saleId]);
@@ -838,9 +992,12 @@ exports.deleteSale = async (req, res) => {
     try {
         connection = await db.getConnection();
         await connection.beginTransaction();
-        const [saleRow] = await connection.query('SELECT TranId FROM sales WHERE ID = ?', [req.params.id]);
+        const [saleRow] = await connection.query('SELECT TranId, CustomerId FROM sales WHERE ID = ?', [req.params.id]);
         const tranId = saleRow[0]?.TranId;
+        const oldCustomerId = saleRow[0]?.CustomerId || null;
         const wasFromCommitment = tranId && (tranId.startsWith('ORD-') || tranId.startsWith('PRF-'));
+
+        const [linkedDeposits] = await connection.query('SELECT id FROM sale_deposits WHERE SalesId = ?', [req.params.id]);
 
         const [items] = await connection.query(`SELECT si.ItemId, si.Quantity, i.isService FROM salesitem si JOIN items i ON si.ItemId = i.id WHERE si.SalesID = ?`, [req.params.id]);
         for (const item of items) {
@@ -859,6 +1016,15 @@ exports.deleteSale = async (req, res) => {
         await connection.query('DELETE FROM sales WHERE ID = ?', [req.params.id]);
         await connection.query('DELETE FROM sale_deposits WHERE SalesId = ?', [req.params.id]);
 
+        // Clean physical customer_ledger rows & recalculate running balance
+        await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType IN ("Sale", "Sale Deposit")', [req.params.id]);
+        for (const ld of linkedDeposits) {
+            await connection.query('DELETE FROM customer_ledger WHERE ReferenceId = ? AND TransactionType = "Sale Deposit"', [ld.id]);
+        }
+        if (oldCustomerId) {
+            await recalculateCustomerLedger(connection, oldCustomerId);
+        }
+
         // Remove from bank_ledger and recalculate
         const [oldBank] = await connection.query('SELECT PaymentMethodId FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Sale"', [req.params.id]);
         await connection.query('DELETE FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Sale"', [req.params.id]);
@@ -873,384 +1039,5 @@ exports.deleteSale = async (req, res) => {
         res.status(500).json({ error: e.message });
     } finally {
         if (connection) connection.release();
-    }
-};
-
-// ─── CUSTOMER INQUIRIES / DEMAND REQUESTS (ZERO STOCK IMPACT) ───
-const ensureCustomerInquiryTable = async () => {
-    try {
-        await db.query(`
-            CREATE TABLE IF NOT EXISTS customer_inquiries (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                requestId VARCHAR(50) NULL,
-                customerId INT NULL,
-                customerName VARCHAR(255) NULL,
-                customerPhone VARCHAR(100) NULL,
-                Date DATE NULL,
-                SubPric DECIMAL(15,2) DEFAULT 0,
-                VAT DECIMAL(15,2) DEFAULT 0,
-                TotalPrice DECIMAL(15,2) DEFAULT 0,
-                priority VARCHAR(50) DEFAULT 'Normal',
-                status VARCHAR(50) DEFAULT 'Pending',
-                remark TEXT NULL,
-                notes TEXT NULL,
-                itemDescription VARCHAR(255) NULL,
-                quantity DECIMAL(10,2) DEFAULT 1,
-                targetPrice DECIMAL(15,2) DEFAULT 0,
-                itemId VARCHAR(50) NULL,
-                userId INT NULL,
-                createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
-                updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-            )
-        `);
-
-        // Migration check for missing columns if table already existed
-        const safeAddCol = async (col, def) => {
-            try {
-                const [exists] = await db.query(`SHOW COLUMNS FROM customer_inquiries LIKE ?`, [col]);
-                if (exists.length === 0) {
-                    await db.query(`ALTER TABLE customer_inquiries ADD COLUMN ${col} ${def}`);
-                }
-            } catch (err) {}
-        };
-
-        await safeAddCol('requestId', 'VARCHAR(50) NULL');
-        await safeAddCol('Date', 'DATE NULL');
-        await safeAddCol('SubPric', 'DECIMAL(15,2) DEFAULT 0');
-        await safeAddCol('VAT', 'DECIMAL(15,2) DEFAULT 0');
-        await safeAddCol('TotalPrice', 'DECIMAL(15,2) DEFAULT 0');
-        await safeAddCol('remark', 'TEXT NULL');
-        await safeAddCol('notes', 'TEXT NULL');
-        await safeAddCol('itemDescription', 'VARCHAR(255) NULL');
-        await safeAddCol('priority', 'VARCHAR(50) DEFAULT "Normal"');
-        await safeAddCol('status', 'VARCHAR(50) DEFAULT "Pending"');
-        await safeAddCol('salesOrderId', 'VARCHAR(50) NULL');
-
-        await db.query(`
-            CREATE TABLE IF NOT EXISTS customer_inquiry_items (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                inquiryId INT NOT NULL,
-                ItemId VARCHAR(50) NULL,
-                itemDescription VARCHAR(255) NOT NULL,
-                Quantity DECIMAL(10,2) DEFAULT 1,
-                Price DECIMAL(15,2) DEFAULT 0,
-                Discount DECIMAL(5,2) DEFAULT 0,
-                VAT DECIMAL(15,2) DEFAULT 0,
-                TotalPrice DECIMAL(15,2) DEFAULT 0,
-                isService TINYINT(1) DEFAULT 0,
-                taxPercentage DECIMAL(5,2) DEFAULT 0,
-                notes TEXT NULL,
-                INDEX idx_inquiry (inquiryId)
-            )
-        `);
-
-        try {
-            await db.query('ALTER TABLE customer_inquiry_items MODIFY COLUMN ItemId VARCHAR(50) NULL');
-        } catch (mErr) {}
-    } catch (e) {
-        console.error('Error ensuring customer_inquiries table:', e);
-    }
-};
-
-// Initialize table on module load
-ensureCustomerInquiryTable();
-
-exports.getCustomerRequests = async (req, res) => {
-    try {
-        await ensureCustomerInquiryTable();
-        const [rows] = await db.query(`
-            SELECT ci.*, 
-                   COALESCE(ci.remark, ci.notes, '') as remark,
-                   COALESCE(c.name, ci.customerName, 'Walk-in Customer') as resolvedCustomerName,
-                   COALESCE(c.phone1, ci.customerPhone, '') as resolvedCustomerPhone,
-                   u.username as userName,
-                   TRIM(CONCAT(COALESCE(u.firstName, ''), ' ', COALESCE(u.lastName, ''))) as userFullName
-            FROM customer_inquiries ci
-            LEFT JOIN customers c ON ci.customerId = c.id
-            LEFT JOIN users u ON ci.userId = u.id
-            ORDER BY ci.id DESC
-        `);
-
-        // Fetch child line items safely
-        if (rows.length > 0) {
-            try {
-                const ids = rows.map(r => r.id);
-                const placeholders = ids.map(() => '?').join(',');
-                const [allItems] = await db.query(`
-                    SELECT cii.*, i.description as catalogDescription, t.amount as taxAmount
-                    FROM customer_inquiry_items cii
-                    LEFT JOIN items i ON cii.ItemId = i.id
-                    LEFT JOIN taxes t ON i.taxId = t.id
-                    WHERE cii.inquiryId IN (${placeholders})
-                    ORDER BY cii.id ASC
-                `, ids);
-
-                const itemMap = {};
-                allItems.forEach(item => {
-                    if (!itemMap[item.inquiryId]) itemMap[item.inquiryId] = [];
-                    itemMap[item.inquiryId].push(item);
-                });
-
-                rows.forEach(r => {
-                    if (itemMap[r.id] && itemMap[r.id].length > 0) {
-                        r.items = itemMap[r.id];
-                    } else if (r.itemDescription) {
-                        // Fallback for legacy single-item records
-                        r.items = [{
-                            id: `LEGACY-${r.id}`,
-                            inquiryId: r.id,
-                            ItemId: r.itemId,
-                            itemDescription: r.itemDescription,
-                            Quantity: r.quantity || 1,
-                            Price: r.targetPrice || 0,
-                            Discount: 0,
-                            VAT: 0,
-                            TotalPrice: ((parseFloat(r.quantity) || 1) * (parseFloat(r.targetPrice) || 0)).toFixed(2),
-                            notes: r.notes || ''
-                        }];
-                    } else {
-                        r.items = [];
-                    }
-                });
-            } catch (itemErr) {
-                console.error('[NOTICE] Error fetching child inquiry items:', itemErr.message);
-                rows.forEach(r => {
-                    if (!r.items) {
-                        r.items = r.itemDescription ? [{
-                            id: `LEGACY-${r.id}`,
-                            inquiryId: r.id,
-                            ItemId: r.itemId,
-                            itemDescription: r.itemDescription,
-                            Quantity: r.quantity || 1,
-                            Price: r.targetPrice || 0,
-                            Discount: 0,
-                            VAT: 0,
-                            TotalPrice: ((parseFloat(r.quantity) || 1) * (parseFloat(r.targetPrice) || 0)).toFixed(2),
-                            notes: r.notes || ''
-                        }] : [];
-                    }
-                });
-            }
-        }
-
-        res.json(rows);
-    } catch (e) {
-        console.error('[GET CUSTOMER REQUESTS ERROR]', e);
-        res.status(500).json({ error: e.message });
-    }
-};
-
-exports.createCustomerRequest = async (req, res) => {
-    let connection;
-    try {
-        await ensureCustomerInquiryTable();
-        const {
-            customerId,
-            customerName,
-            customerPhone,
-            Date: reqDate,
-            SubPric = 0,
-            VAT = 0,
-            TotalPrice = 0,
-            priority = 'Normal',
-            status = 'Pending',
-            remark = '',
-            notes = '',
-            items = []
-        } = req.body;
-
-        const effectiveRemark = remark || notes || '';
-        const effectiveDate = reqDate || new Date().toISOString().split('T')[0];
-        const userId = req.user?.id || req.body.userId || null;
-
-        connection = await db.getConnection();
-        await connection.beginTransaction();
-
-        const [maxRow] = await connection.query('SELECT MAX(id) as maxId FROM customer_inquiries');
-        const nextReqId = `REQ-${(maxRow[0].maxId || 0) + 1}`;
-
-        const primaryItemDesc = (items && items.length > 0) ? (items[0].itemDescription || 'Multiple Items') : 'Customer Request';
-
-        const [result] = await connection.query(`
-            INSERT INTO customer_inquiries 
-            (requestId, customerId, customerName, customerPhone, Date, SubPric, VAT, TotalPrice, priority, status, remark, notes, itemDescription, userId)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-            nextReqId,
-            customerId || null,
-            customerName || null,
-            customerPhone || null,
-            effectiveDate,
-            parseFloat(SubPric) || 0,
-            parseFloat(VAT) || 0,
-            parseFloat(TotalPrice) || 0,
-            priority || 'Normal',
-            status || 'Pending',
-            effectiveRemark || null,
-            effectiveRemark || null,
-            primaryItemDesc,
-            userId
-        ]);
-
-        const inquiryId = result.insertId;
-
-        if (Array.isArray(items) && items.length > 0) {
-            for (const item of items) {
-                await connection.query(`
-                    INSERT INTO customer_inquiry_items 
-                    (inquiryId, ItemId, itemDescription, Quantity, Price, Discount, VAT, TotalPrice, isService, taxPercentage, notes)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                `, [
-                    inquiryId,
-                    item.ItemId || null,
-                    item.itemDescription || 'Item',
-                    parseFloat(item.Quantity) || 1,
-                    parseFloat(item.Price) || 0,
-                    parseFloat(item.Discount) || 0,
-                    parseFloat(item.VAT) || 0,
-                    parseFloat(item.TotalPrice) || 0,
-                    item.isService ? 1 : 0,
-                    parseFloat(item.taxPercentage) || 0,
-                    item.notes || null
-                ]);
-            }
-        }
-
-        await connection.commit();
-        res.status(201).json({ message: 'Customer request recorded successfully', id: inquiryId, requestId: nextReqId });
-    } catch (e) {
-        if (connection) await connection.rollback();
-        res.status(500).json({ error: e.message });
-    } finally {
-        if (connection) connection.release();
-    }
-};
-
-exports.updateCustomerRequest = async (req, res) => {
-    let connection;
-    try {
-        await ensureCustomerInquiryTable();
-        const { id } = req.params;
-        const {
-            customerId,
-            customerName,
-            customerPhone,
-            Date: reqDate,
-            SubPric = 0,
-            VAT = 0,
-            TotalPrice = 0,
-            priority,
-            status,
-            remark,
-            notes,
-            items = []
-        } = req.body;
-
-        const effectiveRemark = remark !== undefined ? remark : (notes || '');
-
-        connection = await db.getConnection();
-        await connection.beginTransaction();
-
-        const primaryItemDesc = (items && items.length > 0) ? (items[0].itemDescription || 'Multiple Items') : 'Customer Request';
-
-        await connection.query(`
-            UPDATE customer_inquiries SET 
-                customerId = ?,
-                customerName = ?,
-                customerPhone = ?,
-                Date = COALESCE(?, Date),
-                SubPric = ?,
-                VAT = ?,
-                TotalPrice = ?,
-                priority = COALESCE(?, priority),
-                status = COALESCE(?, status),
-                remark = ?,
-                notes = ?,
-                itemDescription = ?,
-                updatedAt = NOW()
-            WHERE id = ?
-        `, [
-            customerId || null,
-            customerName || null,
-            customerPhone || null,
-            reqDate || null,
-            parseFloat(SubPric) || 0,
-            parseFloat(VAT) || 0,
-            parseFloat(TotalPrice) || 0,
-            priority,
-            status,
-            effectiveRemark,
-            effectiveRemark,
-            primaryItemDesc,
-            id
-        ]);
-
-        if (Array.isArray(items)) {
-            await connection.query('DELETE FROM customer_inquiry_items WHERE inquiryId = ?', [id]);
-            for (const item of items) {
-                await connection.query(`
-                    INSERT INTO customer_inquiry_items 
-                    (inquiryId, ItemId, itemDescription, Quantity, Price, Discount, VAT, TotalPrice, isService, taxPercentage, notes)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                `, [
-                    id,
-                    item.ItemId || null,
-                    item.itemDescription || 'Item',
-                    parseFloat(item.Quantity) || 1,
-                    parseFloat(item.Price) || 0,
-                    parseFloat(item.Discount) || 0,
-                    parseFloat(item.VAT) || 0,
-                    parseFloat(item.TotalPrice) || 0,
-                    item.isService ? 1 : 0,
-                    parseFloat(item.taxPercentage) || 0,
-                    item.notes || null
-                ]);
-            }
-        }
-
-        await connection.commit();
-        res.json({ message: 'Customer request updated successfully' });
-    } catch (e) {
-        if (connection) await connection.rollback();
-        res.status(500).json({ error: e.message });
-    } finally {
-        if (connection) connection.release();
-    }
-};
-
-exports.updateCustomerRequestStatus = async (req, res) => {
-    try {
-        await ensureCustomerInquiryTable();
-        const { id } = req.params;
-        const { status, remark, salesOrderId } = req.body;
-        
-        let sql = `UPDATE customer_inquiries SET status = ?, updatedAt = NOW()`;
-        const params = [status];
-        if (remark !== undefined) {
-            sql += `, remark = ?, notes = ?`;
-            params.push(remark, remark);
-        }
-        if (salesOrderId !== undefined) {
-            sql += `, salesOrderId = ?`;
-            params.push(salesOrderId);
-        }
-        sql += ` WHERE id = ?`;
-        params.push(id);
-
-        await db.query(sql, params);
-        res.json({ message: 'Status updated successfully' });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
-};
-
-exports.deleteCustomerRequest = async (req, res) => {
-    try {
-        await ensureCustomerInquiryTable();
-        await db.query('DELETE FROM customer_inquiry_items WHERE inquiryId = ?', [req.params.id]);
-        await db.query('DELETE FROM customer_inquiries WHERE id = ?', [req.params.id]);
-        res.json({ message: 'Customer request removed successfully' });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
     }
 };

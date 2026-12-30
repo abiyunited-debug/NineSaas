@@ -186,10 +186,10 @@ const SearchableSelect = ({
                 )}
             </div>
 
-            {/* Options List */}
+            {/* Options List (capped to 100 visible rows for instant open on large catalogs) */}
             <div className="searchable-select-options custom-scrollbar" style={{ overflowY: 'auto', flex: 1, maxHeight: '250px', padding: '4px' }}>
                 {filteredOptions.length > 0 ? (
-                    filteredOptions.map((opt) => {
+                    filteredOptions.slice(0, 100).map((opt) => {
                         const isSelected = String(opt.value) === String(value);
                         return (
                             <div 
@@ -259,8 +259,12 @@ const SearchableSelect = ({
             </div>
             
             {/* Footer indicator showing total available */}
-            <div style={{ padding: '6px 12px', background: '#f8fafc', borderTop: '1px solid #f1f5f9', fontSize: '11px', color: '#64748b', display: 'flex', justifyContent: 'between', alignItems: 'center' }}>
-                <span>{filteredOptions.length} of {options.length} options</span>
+            <div style={{ padding: '6px 12px', background: '#f8fafc', borderTop: '1px solid #f1f5f9', fontSize: '11px', color: '#64748b', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>
+                    {filteredOptions.length > 100
+                        ? `Showing 100 of ${filteredOptions.length} — type to narrow`
+                        : `${filteredOptions.length} of ${options.length} options`}
+                </span>
                 {searchTerm && (
                     <span className="badge bg-light text-secondary border ms-auto" style={{ fontSize: '10px' }}>
                         Filtered

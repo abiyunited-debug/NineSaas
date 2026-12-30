@@ -1,5 +1,24 @@
+const crypto = require('crypto');
 const db = require('../config/db');
-const { recordBankLedgerEntry, recalculateBankLedger } = require('../helpers/ledgerHelper');
+const { ensureSchemaMigrated } = require('../helpers/schemaMigrationHelper');
+const {
+    recordBankLedgerEntry,
+    recalculateBankLedger,
+    assertNonNegativeBankTimeline,
+    isCashAccountType
+} = require('../helpers/ledgerHelper');
+
+const SYSTEM_CATEGORIES = ['Opening Balance', 'Internal Transfer'];
+const PROTECTED_TX_TYPES = [
+    'Opening Balance',
+    'Sale',
+    'Purchase',
+    'Sale Deposit',
+    'Purchase Deposit',
+    'Wallet Deposit',
+    'Customer Payment',
+    'Vendor Payment'
+];
 
 const combineDateWithCurrentTime = (dateStr) => {
     if (!dateStr) return new Date();
@@ -11,11 +30,50 @@ const combineDateWithCurrentTime = (dateStr) => {
     return new Date(`${dateStr}T${timeStr}`);
 };
 
+const toDateOnlyStr = (d) => {
+    if (!d) return '';
+    try {
+        return new Date(d).toISOString().slice(0, 10);
+    } catch (_) {
+        return String(d).slice(0, 10);
+    }
+};
+
+const safeCountQuery = async (sql, params = []) => {
+    try {
+        const [[row]] = await db.query(sql, params);
+        return Number(row?.c || 0);
+    } catch (_) {
+        return 0;
+    }
+};
+
+const extractFirstPmId = (raw) => {
+    if (!raw) return null;
+    if (typeof raw === 'number') return raw;
+    const str = String(raw).trim();
+    if (!str) return null;
+    try {
+        const parsed = JSON.parse(str);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+            const first = parsed[0];
+            if (typeof first === 'object' && first !== null) return Number(first.id || first.paymentMethodId || first.PaymentMethodId) || null;
+            return Number(first) || null;
+        }
+        if (typeof parsed === 'number') return parsed;
+    } catch (_) {
+        const num = parseInt(str.split(',')[0], 10);
+        return Number.isNaN(num) ? null : num;
+    }
+    return null;
+};
+
 /**
- * Get all payment methods / bank accounts with running balances & transaction counts
+ * Get all payment methods / bank accounts with BookBalance, ReconciledBalance, PendingCount & inflows/outflows
  */
 exports.getAccounts = async (req, res) => {
     try {
+        await ensureSchemaMigrated();
         const [accounts] = await db.query(`
             SELECT 
                 pm.id,
@@ -26,7 +84,11 @@ exports.getAccounts = async (req, res) => {
                 COALESCE(pm.OpeningBalance, 0) AS OpeningBalance,
                 pm.OpeningBalanceDate,
                 COALESCE(pm.CurrentBalance, 0) AS CurrentBalance,
+                COALESCE(SUM(CASE WHEN bl.Flow = 'Debit' THEN bl.Amount WHEN bl.Flow = 'Credit' THEN -bl.Amount ELSE 0 END), 0) AS BookBalance,
+                COALESCE(SUM(CASE WHEN bl.Reconciled = 1 AND bl.Flow = 'Debit' THEN bl.Amount WHEN bl.Reconciled = 1 AND bl.Flow = 'Credit' THEN -bl.Amount ELSE 0 END), 0) AS ReconciledBalance,
                 COALESCE(COUNT(bl.id), 0) AS transactionCount,
+                COALESCE(SUM(CASE WHEN bl.Reconciled = 1 THEN 1 ELSE 0 END), 0) AS reconciledCount,
+                COALESCE(SUM(CASE WHEN bl.Reconciled = 0 THEN 1 ELSE 0 END), 0) AS PendingCount,
                 COALESCE(SUM(CASE WHEN bl.Flow = 'Debit' THEN bl.Amount ELSE 0 END), 0) AS totalInflow,
                 COALESCE(SUM(CASE WHEN bl.Flow = 'Credit' THEN bl.Amount ELSE 0 END), 0) AS totalOutflow
             FROM paymentmethod pm
@@ -34,7 +96,24 @@ exports.getAccounts = async (req, res) => {
             GROUP BY pm.id
             ORDER BY pm.name ASC
         `);
-        res.json(accounts);
+
+        const enriched = (accounts || []).map((a) => {
+            const bookBal = Number(a.transactionCount || 0) > 0
+                ? parseFloat(a.BookBalance || 0)
+                : parseFloat(a.CurrentBalance || 0);
+            const recBal = parseFloat(a.ReconciledBalance || 0);
+            const isCash = isCashAccountType(a.AccountType);
+            return {
+                ...a,
+                CurrentBalance: bookBal.toFixed(2),
+                BookBalance: bookBal.toFixed(2),
+                ReconciledBalance: recBal.toFixed(2),
+                UnreconciledVariance: (bookBal - recBal).toFixed(2),
+                PendingCount: Number(a.PendingCount || 0),
+                needsReplenishment: isCash && bookBal < -0.005
+            };
+        });
+        res.json(enriched);
     } catch (err) {
         console.error('getAccounts error:', err);
         res.status(500).json({ error: err.message });
@@ -47,34 +126,40 @@ exports.getAccounts = async (req, res) => {
 exports.createAccount = async (req, res) => {
     let connection;
     try {
+        await ensureSchemaMigrated();
         const { name, AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate } = req.body;
         if (!name || !name.trim()) {
             return res.status(400).json({ error: 'Account / Bank name is required' });
         }
 
+        const accType = AccountType || 'Bank';
+        const openBal = parseFloat(OpeningBalance) || 0;
+        if (!isCashAccountType(accType) && openBal < -0.005) {
+            return res.status(400).json({
+                error: 'Blocked: Bank and Mobile Wallet accounts cannot start with a negative opening balance.'
+            });
+        }
+
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const openBal = parseFloat(OpeningBalance) || 0;
         const openDate = OpeningBalanceDate ? combineDateWithCurrentTime(OpeningBalanceDate) : new Date();
 
         const [result] = await connection.query(`
             INSERT INTO paymentmethod (name, AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate, CurrentBalance)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 0.00)
         `, [
             name.trim(),
             AccountNo ? AccountNo.trim() : null,
             HolderName ? HolderName.trim() : null,
-            AccountType || 'Bank',
+            accType,
             openBal.toFixed(2),
-            OpeningBalanceDate || null,
-            openBal.toFixed(2)
+            OpeningBalanceDate || null
         ]);
 
         const accountId = result.insertId;
 
-        // If an opening balance is configured, record it in bank_ledger
-        if (openBal !== 0) {
+        if (Math.abs(openBal) > 0.005) {
             await recordBankLedgerEntry(connection, {
                 PaymentMethodId: accountId,
                 TransactionType: 'Opening Balance',
@@ -91,10 +176,14 @@ exports.createAccount = async (req, res) => {
             });
         }
 
+        await assertNonNegativeBankTimeline(connection, accountId);
         await connection.commit();
         res.status(201).json({ message: 'Bank account created successfully', id: accountId });
     } catch (err) {
         if (connection) await connection.rollback();
+        if (err.statusCode === 400) {
+            return res.status(400).json({ error: err.message, code: err.code });
+        }
         console.error('createAccount error:', err);
         res.status(500).json({ error: err.message });
     } finally {
@@ -108,6 +197,7 @@ exports.createAccount = async (req, res) => {
 exports.updateAccount = async (req, res) => {
     let connection;
     try {
+        await ensureSchemaMigrated();
         const { id } = req.params;
         const { name, AccountNo, HolderName, AccountType, OpeningBalance, OpeningBalanceDate } = req.body;
 
@@ -115,17 +205,27 @@ exports.updateAccount = async (req, res) => {
             return res.status(400).json({ error: 'Account / Bank name is required' });
         }
 
+        const accType = AccountType || 'Bank';
+        const openBal = parseFloat(OpeningBalance) || 0;
+        if (!isCashAccountType(accType) && openBal < -0.005) {
+            return res.status(400).json({
+                error: 'Blocked: Bank and Mobile Wallet accounts cannot have a negative opening balance.'
+            });
+        }
+
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [[existing]] = await connection.query('SELECT * FROM paymentmethod WHERE id = ?', [id]);
+        const [[existing]] = await connection.query('SELECT * FROM paymentmethod WHERE id = ? FOR UPDATE', [id]);
         if (!existing) {
             await connection.rollback();
             return res.status(404).json({ error: 'Account not found' });
         }
 
-        const openBal = parseFloat(OpeningBalance) || 0;
         const oldOpenBal = parseFloat(existing.OpeningBalance) || 0;
+        const oldOpenDate = toDateOnlyStr(existing.OpeningBalanceDate);
+        const newOpenDate = OpeningBalanceDate ? toDateOnlyStr(OpeningBalanceDate) : '';
+        const typeChanged = String(existing.AccountType || 'Bank') !== String(accType);
 
         await connection.query(`
             UPDATE paymentmethod 
@@ -135,37 +235,39 @@ exports.updateAccount = async (req, res) => {
             name.trim(),
             AccountNo ? AccountNo.trim() : null,
             HolderName ? HolderName.trim() : null,
-            AccountType || 'Bank',
+            accType,
             openBal.toFixed(2),
             OpeningBalanceDate || null,
             id
         ]);
 
-        // If opening balance changed, update or create the opening balance record in bank_ledger
-        if (openBal !== oldOpenBal) {
+        if (Math.abs(openBal - oldOpenBal) > 0.005 || oldOpenDate !== newOpenDate || typeChanged) {
             const [[openEntry]] = await connection.query(
-                'SELECT id FROM bank_ledger WHERE PaymentMethodId = ? AND TransactionType = "Opening Balance" LIMIT 1',
+                'SELECT id FROM bank_ledger WHERE PaymentMethodId = ? AND TransactionType = "Opening Balance" LIMIT 1 FOR UPDATE',
                 [id]
             );
 
+            const effectiveDate = OpeningBalanceDate ? combineDateWithCurrentTime(OpeningBalanceDate) : new Date();
+
             if (openEntry) {
-                if (openBal === 0) {
+                if (Math.abs(openBal) <= 0.005) {
                     await connection.query('DELETE FROM bank_ledger WHERE id = ?', [openEntry.id]);
                 } else {
                     await connection.query(`
                         UPDATE bank_ledger 
-                        SET Amount = ?, DebitAmount = ?, CreditAmount = ?, Flow = ?, TransactionDate = ?
+                        SET Amount = ?, DebitAmount = ?, CreditAmount = ?, Flow = ?, TransactionDate = ?, Description = ?
                         WHERE id = ?
                     `, [
-                        Math.abs(openBal),
-                        openBal > 0 ? Math.abs(openBal) : 0,
-                        openBal < 0 ? Math.abs(openBal) : 0,
+                        Math.abs(openBal).toFixed(2),
+                        openBal > 0 ? Math.abs(openBal).toFixed(2) : '0.00',
+                        openBal < 0 ? Math.abs(openBal).toFixed(2) : '0.00',
                         openBal >= 0 ? 'Debit' : 'Credit',
-                        OpeningBalanceDate ? combineDateWithCurrentTime(OpeningBalanceDate) : new Date(),
+                        effectiveDate,
+                        `Initial opening balance for ${name.trim()}`,
                         openEntry.id
                     ]);
                 }
-            } else if (openBal !== 0) {
+            } else if (Math.abs(openBal) > 0.005) {
                 await recordBankLedgerEntry(connection, {
                     PaymentMethodId: id,
                     TransactionType: 'Opening Balance',
@@ -178,17 +280,21 @@ exports.updateAccount = async (req, res) => {
                     CounterpartyName: HolderName || 'System Setup',
                     Category: 'Opening Balance',
                     UserId: req.user?.id || null,
-                    TransactionDate: OpeningBalanceDate ? combineDateWithCurrentTime(OpeningBalanceDate) : new Date()
+                    TransactionDate: effectiveDate
                 });
             }
 
             await recalculateBankLedger(connection, id);
+            await assertNonNegativeBankTimeline(connection, id);
         }
 
         await connection.commit();
         res.json({ message: 'Bank account updated successfully' });
     } catch (err) {
         if (connection) await connection.rollback();
+        if (err.statusCode === 400) {
+            return res.status(400).json({ error: err.message, code: err.code });
+        }
         console.error('updateAccount error:', err);
         res.status(500).json({ error: err.message });
     } finally {
@@ -197,20 +303,48 @@ exports.updateAccount = async (req, res) => {
 };
 
 /**
- * Delete a bank account if safe
+ * Delete a bank account if safe — checks ALL 8 financial tables and returns 409 Conflict if linked
  */
 exports.deleteAccount = async (req, res) => {
     try {
         const { id } = req.params;
+        const idStr = String(id);
+        const likePattern = `%${idStr}%`;
 
-        // Check if referenced in sales or purchases
-        const [[sCount]] = await db.query('SELECT COUNT(*) as c FROM sales WHERE PaymentMethodId = ?', [id]);
-        const [[pCount]] = await db.query('SELECT COUNT(*) as c FROM purchase WHERE PaymentMethodId = ?', [id]);
-        const [[lCount]] = await db.query('SELECT COUNT(*) as c FROM bank_ledger WHERE PaymentMethodId = ?', [id]);
+        const [
+            ledgerCount,
+            salesCount,
+            purchaseCount,
+            creditPayCount,
+            saleDepCount,
+            purDepCount,
+            cusWalletCount,
+            venWalletCount
+        ] = await Promise.all([
+            safeCountQuery('SELECT COUNT(*) AS c FROM bank_ledger WHERE PaymentMethodId = ?', [id]),
+            safeCountQuery('SELECT COUNT(*) AS c FROM sales WHERE PaymentMethodId = ?', [id]),
+            safeCountQuery('SELECT COUNT(*) AS c FROM purchase WHERE PaymentMethodId = ?', [id]),
+            safeCountQuery('SELECT COUNT(*) AS c FROM credit_payments WHERE PaymentMethodId = ?', [id]),
+            safeCountQuery('SELECT COUNT(*) AS c FROM sale_deposits WHERE PaymentMethodIds LIKE ?', [likePattern]),
+            safeCountQuery('SELECT COUNT(*) AS c FROM purchase_deposits WHERE PaymentMethodIds LIKE ?', [likePattern]),
+            safeCountQuery('SELECT COUNT(*) AS c FROM customer_wallet WHERE PaymentMethodIds LIKE ?', [likePattern]),
+            safeCountQuery('SELECT COUNT(*) AS c FROM vendor_wallet WHERE PaymentMethodIds LIKE ?', [likePattern])
+        ]);
 
-        if (sCount.c > 0 || pCount.c > 0 || lCount.c > 0) {
-            return res.status(400).json({
-                error: `Cannot delete this account because it has active transaction records (${sCount.c} sales, ${pCount.c} purchases, ${lCount.c} ledger entries). You can edit its name or balance instead.`
+        const reasons = [];
+        if (ledgerCount > 0) reasons.push(`${ledgerCount} bank ledger entries`);
+        if (salesCount > 0) reasons.push(`${salesCount} sales`);
+        if (purchaseCount > 0) reasons.push(`${purchaseCount} purchases`);
+        if (creditPayCount > 0) reasons.push(`${creditPayCount} credit payments`);
+        if (saleDepCount > 0) reasons.push(`${saleDepCount} sale deposits`);
+        if (purDepCount > 0) reasons.push(`${purDepCount} purchase deposits`);
+        if (cusWalletCount > 0) reasons.push(`${cusWalletCount} customer wallet deposits`);
+        if (venWalletCount > 0) reasons.push(`${venWalletCount} vendor wallet deposits`);
+
+        if (reasons.length > 0) {
+            return res.status(409).json({
+                error: `Delete blocked: account is referenced by ${reasons.join(', ')}.`,
+                lockReasons: reasons
             });
         }
 
@@ -223,33 +357,76 @@ exports.deleteAccount = async (req, res) => {
 };
 
 /**
- * Get full ledger statement for a bank account with date and category filters
+ * Get full ledger statement for a specific bank account OR 'all' (consolidated cashbook).
+ * Supports filters: from, to, type, category, reconciled (all | 1 | 0), search.
+ * Ordered newest user-entered TransactionDate first.
  */
 exports.getBankLedger = async (req, res) => {
     try {
+        await ensureSchemaMigrated();
         const { accountId } = req.params;
-        const { from, to, type, category, search } = req.query;
+        const { from, to, type, category, reconciled, search } = req.query;
+        const isAll = String(accountId).toLowerCase() === 'all';
 
-        const [[account]] = await db.query('SELECT * FROM paymentmethod WHERE id = ?', [accountId]);
-        if (!account) return res.status(404).json({ error: 'Account not found' });
+        let account = null;
+        let openingBalance = 0;
+
+        if (!isAll) {
+            const [[accRow]] = await db.query('SELECT * FROM paymentmethod WHERE id = ?', [accountId]);
+            if (!accRow) return res.status(404).json({ error: 'Account not found' });
+            account = accRow;
+
+            if (from && from.trim()) {
+                const [[priorRow]] = await db.query(`
+                    SELECT RunningBalance
+                    FROM bank_ledger
+                    WHERE PaymentMethodId = ? AND DATE(TransactionDate) < ?
+                    ORDER BY
+                        DATE(TransactionDate) DESC,
+                        CASE WHEN TransactionType = 'Opening Balance' THEN 0 ELSE 1 END DESC,
+                        CreatedAt DESC,
+                        id DESC
+                    LIMIT 1
+                `, [accountId, from.trim()]);
+                openingBalance = priorRow ? parseFloat(priorRow.RunningBalance || 0) : 0;
+            }
+        }
 
         let sql = `
             SELECT 
                 bl.*,
-                COALESCE(NULLIF(TRIM(CONCAT(COALESCE(u.firstName, ''), ' ', COALESCE(u.lastName, ''))), ''), u.username) AS userName
+                pm.name AS AccountName,
+                pm.AccountNo AS AccountNo,
+                COALESCE(pm.AccountType, 'Bank') AS AccountType,
+                COALESCE(NULLIF(TRIM(CONCAT(COALESCE(u.firstName, ''), ' ', COALESCE(u.lastName, ''))), ''), u.username) AS RecordedByName,
+                COALESCE(NULLIF(TRIM(CONCAT(COALESCE(u.firstName, ''), ' ', COALESCE(u.lastName, ''))), ''), u.username) AS userName,
+                peer.id AS counterLegId,
+                peer.PaymentMethodId AS counterAccountId,
+                peerPm.name AS counterAccountName,
+                peer.Reconciled AS counterReconciled
             FROM bank_ledger bl
+            JOIN paymentmethod pm ON bl.PaymentMethodId = pm.id
             LEFT JOIN users u ON bl.UserId = u.id
-            WHERE bl.PaymentMethodId = ?
+            LEFT JOIN bank_ledger peer
+                ON bl.TransferGroupId IS NOT NULL
+                AND peer.TransferGroupId = bl.TransferGroupId
+                AND peer.id <> bl.id
+            LEFT JOIN paymentmethod peerPm ON peer.PaymentMethodId = peerPm.id
+            WHERE 1=1
         `;
-        const params = [accountId];
+        const params = [];
 
+        if (!isAll) {
+            sql += ' AND bl.PaymentMethodId = ?';
+            params.push(accountId);
+        }
         if (from && from.trim()) {
-            sql += ' AND bl.TransactionDate >= ?';
-            params.push(`${from.trim()} 00:00:00`);
+            sql += ' AND DATE(bl.TransactionDate) >= ?';
+            params.push(from.trim());
         }
         if (to && to.trim()) {
-            sql += ' AND bl.TransactionDate <= ?';
-            params.push(`${to.trim()} 23:59:59`);
+            sql += ' AND DATE(bl.TransactionDate) <= ?';
+            params.push(to.trim());
         }
         if (type && type.trim() && type.trim() !== 'all') {
             sql += ' AND bl.TransactionType = ?';
@@ -259,30 +436,61 @@ exports.getBankLedger = async (req, res) => {
             sql += ' AND bl.Category = ?';
             params.push(category.trim());
         }
+        if (reconciled !== undefined && reconciled !== null && String(reconciled).trim() !== '' && String(reconciled) !== 'all') {
+            sql += ' AND bl.Reconciled = ?';
+            params.push(Number(reconciled) ? 1 : 0);
+        }
         if (search && search.trim()) {
-            sql += ' AND (bl.Description LIKE ? OR bl.ReferenceId LIKE ? OR bl.CounterpartyName LIKE ? OR bl.CounterpartyAccount LIKE ?)';
+            sql += ' AND (bl.Description LIKE ? OR bl.ReferenceId LIKE ? OR bl.CounterpartyName LIKE ? OR bl.CounterpartyAccount LIKE ? OR bl.Category LIKE ? OR pm.name LIKE ?)';
             const q = `%${search.trim()}%`;
-            params.push(q, q, q, q);
+            params.push(q, q, q, q, q, q);
         }
 
-        sql += ' ORDER BY bl.TransactionDate ASC, bl.id ASC';
+        sql += `
+            ORDER BY
+                DATE(bl.TransactionDate) DESC,
+                CASE WHEN bl.TransactionType = 'Opening Balance' THEN 1 ELSE 0 END ASC,
+                bl.CreatedAt DESC,
+                bl.id DESC
+        `;
 
         const [transactions] = await db.query(sql, params);
 
-        // Overall summary for this account
         let totalInflow = 0;
         let totalOutflow = 0;
+        let reconciledBalance = 0;
+        let pendingCount = 0;
         for (const t of transactions) {
-            if (t.Flow === 'Debit') totalInflow += parseFloat(t.Amount || 0);
-            if (t.Flow === 'Credit') totalOutflow += parseFloat(t.Amount || 0);
+            const amt = parseFloat(t.Amount || 0);
+            if (t.Flow === 'Debit') totalInflow += amt;
+            if (t.Flow === 'Credit') totalOutflow += amt;
+            if (Number(t.Reconciled) === 1) {
+                reconciledBalance += (t.Flow === 'Debit' ? amt : t.Flow === 'Credit' ? -amt : 0);
+            } else {
+                pendingCount += 1;
+            }
+        }
+
+        let currentBalance = 0;
+        if (!isAll && account) {
+            currentBalance = Number(account.CurrentBalance || 0);
+        } else {
+            const [[totRow]] = await db.query('SELECT COALESCE(SUM(CurrentBalance), 0) AS total FROM paymentmethod');
+            currentBalance = Number(totRow?.total || 0);
         }
 
         res.json({
-            account,
+            account: account ? {
+                ...account,
+                needsReplenishment: isCashAccountType(account.AccountType) && currentBalance < -0.005
+            } : null,
+            openingBalance: openingBalance.toFixed(2),
             totalInflow: totalInflow.toFixed(2),
             totalOutflow: totalOutflow.toFixed(2),
             netFlow: (totalInflow - totalOutflow).toFixed(2),
-            currentBalance: Number(account.CurrentBalance || 0).toFixed(2),
+            reconciledBalance: reconciledBalance.toFixed(2),
+            pendingCount,
+            currentBalance: currentBalance.toFixed(2),
             transactions
         });
     } catch (err) {
@@ -292,11 +500,41 @@ exports.getBankLedger = async (req, res) => {
 };
 
 /**
- * Add a manual bank transaction (Direct Deposit, Direct Withdrawal, or Operating Expense)
+ * Recalculate chronological running balances for a specific bank account
+ */
+exports.recalculateAccountLedger = async (req, res) => {
+    let connection;
+    try {
+        await ensureSchemaMigrated();
+        const { accountId } = req.params;
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [[account]] = await connection.query('SELECT id, name FROM paymentmethod WHERE id = ? FOR UPDATE', [accountId]);
+        if (!account) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'Account not found' });
+        }
+
+        const finalBalance = await recalculateBankLedger(connection, accountId, { enforceNonNegative: false });
+        await connection.commit();
+        res.json({ message: `Ledger recalculated for ${account.name}`, currentBalance: finalBalance });
+    } catch (err) {
+        if (connection) await connection.rollback();
+        console.error('recalculateAccountLedger error:', err);
+        res.status(500).json({ error: err.message });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
+/**
+ * Add a manual bank transaction (Direct Deposit, Direct Withdrawal, or Expense)
  */
 exports.addTransaction = async (req, res) => {
     let connection;
     try {
+        await ensureSchemaMigrated();
         const {
             PaymentMethodId,
             TransactionType,
@@ -324,28 +562,42 @@ exports.addTransaction = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [entry] = await Promise.all([
-            recordBankLedgerEntry(connection, {
-                PaymentMethodId,
-                TransactionType,
-                ReferenceId: ReferenceId ? ReferenceId.trim() : null,
-                Description: Description ? Description.trim() : `${TransactionType} recorded`,
-                Amount: amt,
-                DebitAmount: flow === 'Debit' ? amt : 0,
-                CreditAmount: flow === 'Credit' ? amt : 0,
-                Flow: flow,
-                CounterpartyName: CounterpartyName ? CounterpartyName.trim() : null,
-                CounterpartyAccount: CounterpartyAccount ? CounterpartyAccount.trim() : null,
-                Category: Category || (TransactionType === 'Expense' ? 'Operating Expense' : 'General'),
-                UserId: req.user?.id || null,
-                TransactionDate: txDate
-            })
-        ]);
+        const [[acc]] = await connection.query('SELECT id, name, AccountType FROM paymentmethod WHERE id = ? FOR UPDATE', [PaymentMethodId]);
+        if (!acc) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'Account not found' });
+        }
 
+        const entry = await recordBankLedgerEntry(connection, {
+            PaymentMethodId,
+            TransactionType,
+            ReferenceId: ReferenceId ? ReferenceId.trim() : null,
+            Description: Description ? Description.trim() : `${TransactionType} recorded`,
+            Amount: amt,
+            DebitAmount: flow === 'Debit' ? amt : 0,
+            CreditAmount: flow === 'Credit' ? amt : 0,
+            Flow: flow,
+            CounterpartyName: CounterpartyName ? CounterpartyName.trim() : null,
+            CounterpartyAccount: CounterpartyAccount ? CounterpartyAccount.trim() : null,
+            Category: Category || (TransactionType === 'Expense' ? 'Operating Expense' : 'General'),
+            UserId: req.user?.id || null,
+            TransactionDate: txDate
+        });
+
+        await assertNonNegativeBankTimeline(connection, PaymentMethodId);
         await connection.commit();
-        res.status(201).json({ message: 'Transaction recorded successfully', entry });
+
+        const finalBal = parseFloat(entry?.runningBalance || 0);
+        res.status(201).json({
+            message: 'Transaction recorded successfully',
+            entry,
+            needsReplenishment: isCashAccountType(acc.AccountType) && finalBal < -0.005
+        });
     } catch (err) {
         if (connection) await connection.rollback();
+        if (err.statusCode === 400) {
+            return res.status(400).json({ error: err.message, code: err.code });
+        }
         console.error('addTransaction error:', err);
         res.status(500).json({ error: err.message });
     } finally {
@@ -359,6 +611,7 @@ exports.addTransaction = async (req, res) => {
 exports.addTransfer = async (req, res) => {
     let connection;
     try {
+        await ensureSchemaMigrated();
         const {
             FromAccountId,
             ToAccountId,
@@ -371,7 +624,7 @@ exports.addTransfer = async (req, res) => {
         if (!FromAccountId || !ToAccountId) {
             return res.status(400).json({ error: 'Source and destination accounts are required' });
         }
-        if (parseInt(FromAccountId) === parseInt(ToAccountId)) {
+        if (parseInt(FromAccountId, 10) === parseInt(ToAccountId, 10)) {
             return res.status(400).json({ error: 'Source and destination accounts cannot be the same' });
         }
 
@@ -383,18 +636,25 @@ exports.addTransfer = async (req, res) => {
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [[fromAcc]] = await connection.query('SELECT name, AccountNo FROM paymentmethod WHERE id = ?', [FromAccountId]);
-        const [[toAcc]] = await connection.query('SELECT name, AccountNo FROM paymentmethod WHERE id = ?', [ToAccountId]);
+        // Lock both accounts in deterministic ascending ID order to avoid deadlocks
+        const lockIds = [Number(FromAccountId), Number(ToAccountId)].sort((a, b) => a - b);
+        const [lockedAccs] = await connection.query(
+            'SELECT id, name, AccountNo, AccountType FROM paymentmethod WHERE id IN (?, ?) ORDER BY id ASC FOR UPDATE',
+            lockIds
+        );
+
+        const fromAcc = lockedAccs.find(a => Number(a.id) === Number(FromAccountId));
+        const toAcc = lockedAccs.find(a => Number(a.id) === Number(ToAccountId));
 
         if (!fromAcc || !toAcc) {
             await connection.rollback();
             return res.status(404).json({ error: 'One or both accounts could not be found' });
         }
 
+        const transferGroupId = `TRFG-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
         const refNo = ReferenceId && ReferenceId.trim() ? ReferenceId.trim() : `TRF-${Date.now()}`;
         const txDate = TransactionDate ? combineDateWithCurrentTime(TransactionDate) : new Date();
 
-        // 1. Record Outflow from source account
         await recordBankLedgerEntry(connection, {
             PaymentMethodId: FromAccountId,
             TransactionType: 'Transfer Out',
@@ -407,11 +667,11 @@ exports.addTransfer = async (req, res) => {
             CounterpartyName: toAcc.name,
             CounterpartyAccount: toAcc.AccountNo || '',
             Category: 'Internal Transfer',
+            TransferGroupId: transferGroupId,
             UserId: req.user?.id || null,
             TransactionDate: txDate
         });
 
-        // 2. Record Inflow into destination account
         await recordBankLedgerEntry(connection, {
             PaymentMethodId: ToAccountId,
             TransactionType: 'Transfer In',
@@ -424,14 +684,23 @@ exports.addTransfer = async (req, res) => {
             CounterpartyName: fromAcc.name,
             CounterpartyAccount: fromAcc.AccountNo || '',
             Category: 'Internal Transfer',
+            TransferGroupId: transferGroupId,
             UserId: req.user?.id || null,
             TransactionDate: txDate
         });
 
+        await assertNonNegativeBankTimeline(connection, FromAccountId);
         await connection.commit();
-        res.status(201).json({ message: 'Fund transfer completed successfully', referenceNo: refNo });
+        res.status(201).json({
+            message: 'Fund transfer completed successfully',
+            referenceNo: refNo,
+            transferGroupId
+        });
     } catch (err) {
         if (connection) await connection.rollback();
+        if (err.statusCode === 400) {
+            return res.status(400).json({ error: err.message, code: err.code });
+        }
         console.error('addTransfer error:', err);
         res.status(500).json({ error: err.message });
     } finally {
@@ -458,50 +727,103 @@ exports.toggleReconcile = async (req, res) => {
 };
 
 /**
- * Delete a manual transaction or transfer
+ * Delete a manual transaction or paired internal transfer (strictly via TransferGroupId, blocks reconciled & system entries)
  */
 exports.deleteTransaction = async (req, res) => {
     let connection;
     try {
+        await ensureSchemaMigrated();
         const { id } = req.params;
 
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        const [[entry]] = await connection.query('SELECT * FROM bank_ledger WHERE id = ?', [id]);
+        const [[entry]] = await connection.query('SELECT * FROM bank_ledger WHERE id = ? FOR UPDATE', [id]);
         if (!entry) {
             await connection.rollback();
             return res.status(404).json({ error: 'Transaction not found' });
         }
 
-        // Prevent direct deletion of system sales/purchases through this endpoint
-        if (['Sale', 'Purchase', 'Customer Payment', 'Vendor Payment'].includes(entry.TransactionType)) {
+        if (PROTECTED_TX_TYPES.includes(entry.TransactionType)) {
             await connection.rollback();
             return res.status(400).json({
-                error: `This entry is linked to ${entry.TransactionType} #${entry.ReferenceId}. Please manage or void it from the Sales or Purchases module.`
+                error: entry.TransactionType === 'Opening Balance'
+                    ? 'Opening Balance entries cannot be deleted directly. Edit the account to update its Opening Balance.'
+                    : `This entry is linked to ${entry.TransactionType} (${entry.ReferenceId || 'system'}). Manage or void it from Sales or Purchases.`
             });
         }
 
-        // If it's a Transfer, remove both the In and Out legs
+        if (Number(entry.Reconciled) === 1) {
+            await connection.rollback();
+            return res.status(400).json({
+                error: 'Cannot delete a reconciled ledger entry. Mark it as Pending first before deleting.'
+            });
+        }
+
+        const affectedAccountIds = new Set([Number(entry.PaymentMethodId)]);
+
         if (entry.TransactionType === 'Transfer In' || entry.TransactionType === 'Transfer Out') {
-            const [linked] = await connection.query(
-                'SELECT id, PaymentMethodId FROM bank_ledger WHERE ReferenceId = ? AND TransactionType IN ("Transfer In", "Transfer Out")',
-                [entry.ReferenceId]
-            );
-            await connection.query('DELETE FROM bank_ledger WHERE ReferenceId = ? AND TransactionType IN ("Transfer In", "Transfer Out")', [entry.ReferenceId]);
-            
-            for (const item of linked) {
-                await recalculateBankLedger(connection, item.PaymentMethodId);
+            if (entry.TransferGroupId) {
+                const [linked] = await connection.query(
+                    'SELECT id, PaymentMethodId, Reconciled FROM bank_ledger WHERE TransferGroupId = ? FOR UPDATE',
+                    [entry.TransferGroupId]
+                );
+                if (linked.some(r => Number(r.Reconciled) === 1)) {
+                    await connection.rollback();
+                    return res.status(400).json({
+                        error: 'Cannot delete this transfer because its paired counter-leg is already reconciled. Unreconcile both legs first.'
+                    });
+                }
+                linked.forEach(r => affectedAccountIds.add(Number(r.PaymentMethodId)));
+                await connection.query('DELETE FROM bank_ledger WHERE TransferGroupId = ?', [entry.TransferGroupId]);
+            } else {
+                // Legacy transfer without TransferGroupId: match exact pair by (ReferenceId, Amount, DATE(TransactionDate))
+                const txDateOnly = toDateOnlyStr(entry.TransactionDate);
+                const [linked] = await connection.query(`
+                    SELECT id, PaymentMethodId, Reconciled
+                    FROM bank_ledger
+                    WHERE TransferGroupId IS NULL
+                      AND ReferenceId = ?
+                      AND Amount = ?
+                      AND DATE(TransactionDate) = ?
+                      AND TransactionType IN ('Transfer In', 'Transfer Out')
+                    FOR UPDATE
+                `, [entry.ReferenceId, entry.Amount, txDateOnly]);
+
+                if (linked.length !== 2) {
+                    await connection.rollback();
+                    return res.status(400).json({
+                        error: 'Legacy transfer pair could not be uniquely matched (multiple entries share this ReferenceId). Contact admin to adjust manually.'
+                    });
+                }
+                if (linked.some(r => Number(r.Reconciled) === 1)) {
+                    await connection.rollback();
+                    return res.status(400).json({
+                        error: 'Cannot delete this transfer because its paired leg is already reconciled. Unreconcile both legs first.'
+                    });
+                }
+                const pairIds = linked.map(r => r.id);
+                linked.forEach(r => affectedAccountIds.add(Number(r.PaymentMethodId)));
+                await connection.query('DELETE FROM bank_ledger WHERE id IN (?, ?)', pairIds);
             }
         } else {
             await connection.query('DELETE FROM bank_ledger WHERE id = ?', [id]);
-            await recalculateBankLedger(connection, entry.PaymentMethodId);
+        }
+
+        // Recalculate and assert non-negative timeline on all affected accounts in deterministic order
+        const sortedAccIds = [...affectedAccountIds].sort((a, b) => a - b);
+        for (const accId of sortedAccIds) {
+            await recalculateBankLedger(connection, accId);
+            await assertNonNegativeBankTimeline(connection, accId);
         }
 
         await connection.commit();
         res.json({ message: 'Transaction deleted and running balance recalculated' });
     } catch (err) {
         if (connection) await connection.rollback();
+        if (err.statusCode === 400) {
+            return res.status(400).json({ error: err.message, code: err.code });
+        }
         console.error('deleteTransaction error:', err);
         res.status(500).json({ error: err.message });
     } finally {
@@ -510,12 +832,31 @@ exports.deleteTransaction = async (req, res) => {
 };
 
 /**
- * Dynamic Bank Transaction Categories
+ * Dynamic Bank Transaction Categories with ledger usage counts & total volume
  */
 exports.getCategories = async (req, res) => {
     try {
-        const [rows] = await db.query('SELECT * FROM bank_transaction_categories ORDER BY name ASC');
-        res.json(rows);
+        await ensureSchemaMigrated();
+        const [rows] = await db.query(`
+            SELECT
+                c.id,
+                c.name,
+                COALESCE(c.type, 'Both') AS type,
+                c.createdAt,
+                COALESCE(COUNT(bl.id), 0) AS entryCount,
+                COALESCE(SUM(bl.Amount), 0) AS totalVolume
+            FROM bank_transaction_categories c
+            LEFT JOIN bank_ledger bl ON LOWER(bl.Category) = LOWER(c.name)
+            GROUP BY c.id
+            ORDER BY c.name ASC
+        `);
+        const enriched = (rows || []).map(r => ({
+            ...r,
+            entryCount: Number(r.entryCount || 0),
+            totalVolume: Number(r.totalVolume || 0).toFixed(2),
+            isSystem: SYSTEM_CATEGORIES.includes(r.name)
+        }));
+        res.json(enriched);
     } catch (err) {
         console.error('getCategories error:', err);
         res.status(500).json({ error: err.message });
@@ -524,6 +865,7 @@ exports.getCategories = async (req, res) => {
 
 exports.addCategory = async (req, res) => {
     try {
+        await ensureSchemaMigrated();
         const { name, type } = req.body;
         if (!name || !name.trim()) {
             return res.status(400).json({ error: 'Category name is required' });
@@ -540,9 +882,82 @@ exports.addCategory = async (req, res) => {
     }
 };
 
+exports.updateCategory = async (req, res) => {
+    let connection;
+    try {
+        await ensureSchemaMigrated();
+        const { id } = req.params;
+        const { name, type } = req.body;
+        if (!name || !name.trim()) {
+            return res.status(400).json({ error: 'Category name is required' });
+        }
+        const cleanName = name.trim();
+        const scope = ['Income', 'Expense', 'Both'].includes(type) ? type : 'Both';
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [[existing]] = await connection.query('SELECT * FROM bank_transaction_categories WHERE id = ? FOR UPDATE', [id]);
+        if (!existing) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'Category not found' });
+        }
+        if (SYSTEM_CATEGORIES.includes(existing.name)) {
+            await connection.rollback();
+            return res.status(400).json({ error: `"${existing.name}" is a protected system category and cannot be modified.` });
+        }
+
+        const [[dup]] = await connection.query(
+            'SELECT id FROM bank_transaction_categories WHERE LOWER(name) = LOWER(?) AND id <> ?',
+            [cleanName, id]
+        );
+        if (dup) {
+            await connection.rollback();
+            return res.status(409).json({ error: `Category "${cleanName}" already exists.` });
+        }
+
+        await connection.query(
+            'UPDATE bank_transaction_categories SET name = ?, type = ? WHERE id = ?',
+            [cleanName, scope, id]
+        );
+
+        if (existing.name.toLowerCase() !== cleanName.toLowerCase()) {
+            await connection.query(
+                'UPDATE bank_ledger SET Category = ? WHERE LOWER(Category) = LOWER(?)',
+                [cleanName, existing.name]
+            );
+        }
+
+        await connection.commit();
+        res.json({ message: 'Category updated successfully', id: Number(id), name: cleanName, type: scope });
+    } catch (err) {
+        if (connection) await connection.rollback();
+        console.error('updateCategory error:', err);
+        res.status(500).json({ error: err.message });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
 exports.deleteCategory = async (req, res) => {
     try {
         const { id } = req.params;
+        const [[cat]] = await db.query('SELECT id, name FROM bank_transaction_categories WHERE id = ?', [id]);
+        if (!cat) return res.status(404).json({ error: 'Category not found' });
+        if (SYSTEM_CATEGORIES.includes(cat.name)) {
+            return res.status(400).json({ error: `"${cat.name}" is a protected system category and cannot be deleted.` });
+        }
+
+        const [[usage]] = await db.query(
+            'SELECT COUNT(*) AS c FROM bank_ledger WHERE LOWER(Category) = LOWER(?)',
+            [cat.name]
+        );
+        if (Number(usage?.c || 0) > 0) {
+            return res.status(409).json({
+                error: `Cannot delete "${cat.name}" because ${usage.c} ledger entries reference it. Rename it instead.`
+            });
+        }
+
         await db.query('DELETE FROM bank_transaction_categories WHERE id = ?', [id]);
         res.json({ message: 'Category deleted successfully' });
     } catch (err) {
@@ -552,31 +967,62 @@ exports.deleteCategory = async (req, res) => {
 };
 
 /**
- * High-level finance summary cards
+ * High-level finance summary cards + Reconciliation metrics + Petty Cash replenishment alerts
  */
 exports.getFinanceSummary = async (req, res) => {
     try {
-        const [accounts] = await db.query(`
-            SELECT 
-                AccountType,
-                COALESCE(SUM(CurrentBalance), 0) AS totalBalance,
-                COUNT(id) AS accountCount
-            FROM paymentmethod
-            GROUP BY AccountType
+        await ensureSchemaMigrated();
+        const [allAccounts] = await db.query(`
+            SELECT
+                pm.id,
+                pm.name,
+                pm.AccountNo,
+                COALESCE(pm.AccountType, 'Bank') AS AccountType,
+                COALESCE(pm.CurrentBalance, 0) AS CurrentBalance,
+                COALESCE(COUNT(bl.id), 0) AS txCount,
+                COALESCE(SUM(CASE WHEN bl.Flow = 'Debit' THEN bl.Amount WHEN bl.Flow = 'Credit' THEN -bl.Amount ELSE 0 END), 0) AS bookBal,
+                COALESCE(SUM(CASE WHEN bl.Reconciled = 1 AND bl.Flow = 'Debit' THEN bl.Amount WHEN bl.Reconciled = 1 AND bl.Flow = 'Credit' THEN -bl.Amount ELSE 0 END), 0) AS recBal,
+                COALESCE(SUM(CASE WHEN bl.Reconciled = 0 THEN 1 ELSE 0 END), 0) AS pendingCount
+            FROM paymentmethod pm
+            LEFT JOIN bank_ledger bl ON pm.id = bl.PaymentMethodId
+            GROUP BY pm.id
         `);
 
         let bankTotal = 0;
+        let bankCount = 0;
         let walletTotal = 0;
         let cashTotal = 0;
+        let reconciledTotal = 0;
+        let pendingCount = 0;
+        const negativeCashAccounts = [];
 
-        for (const a of accounts) {
-            const type = (a.AccountType || 'Bank').toLowerCase();
-            const bal = parseFloat(a.totalBalance) || 0;
-            if (type.includes('bank')) bankTotal += bal;
-            else if (type.includes('wallet')) walletTotal += bal;
-            else if (type.includes('cash')) cashTotal += bal;
-            else bankTotal += bal;
+        for (const a of allAccounts) {
+            const type = String(a.AccountType || 'Bank').toLowerCase();
+            const bal = Number(a.txCount || 0) > 0 ? parseFloat(a.bookBal || 0) : parseFloat(a.CurrentBalance || 0);
+            reconciledTotal += parseFloat(a.recBal || 0);
+            pendingCount += Number(a.pendingCount || 0);
+
+            if (type.includes('wallet')) {
+                walletTotal += bal;
+            } else if (type.includes('cash')) {
+                cashTotal += bal;
+                if (bal < -0.005) {
+                    negativeCashAccounts.push({
+                        id: a.id,
+                        name: a.name,
+                        AccountNo: a.AccountNo,
+                        currentBalance: bal.toFixed(2),
+                        shortfall: Math.abs(bal).toFixed(2)
+                    });
+                }
+            } else {
+                bankTotal += bal;
+                bankCount += 1;
+            }
         }
+
+        const totalLiquidity = bankTotal + walletTotal + cashTotal;
+        const unreconciledVariance = totalLiquidity - reconciledTotal;
 
         const [recentTransactions] = await db.query(`
             SELECT 
@@ -585,15 +1031,24 @@ exports.getFinanceSummary = async (req, res) => {
                 pm.AccountType
             FROM bank_ledger bl
             JOIN paymentmethod pm ON bl.PaymentMethodId = pm.id
-            ORDER BY bl.TransactionDate DESC, bl.id DESC
+            ORDER BY
+                DATE(bl.TransactionDate) DESC,
+                CASE WHEN bl.TransactionType = 'Opening Balance' THEN 1 ELSE 0 END ASC,
+                bl.CreatedAt DESC,
+                bl.id DESC
             LIMIT 10
         `);
 
         res.json({
             bankTotal: bankTotal.toFixed(2),
+            bankCount,
             walletTotal: walletTotal.toFixed(2),
             cashTotal: cashTotal.toFixed(2),
-            totalLiquidity: (bankTotal + walletTotal + cashTotal).toFixed(2),
+            totalLiquidity: totalLiquidity.toFixed(2),
+            reconciledTotal: reconciledTotal.toFixed(2),
+            pendingCount,
+            unreconciledVariance: unreconciledVariance.toFixed(2),
+            negativeCashAccounts,
             recentTransactions
         });
     } catch (err) {
@@ -603,91 +1058,188 @@ exports.getFinanceSummary = async (req, res) => {
 };
 
 /**
- * 1-Click Sync Historical Sales & Purchases into Bank Ledger
+ * 1-Click Sync Historical Cash Settlements into Bank Ledger (no N+1, no unpaid credit fabrication)
  */
 exports.syncHistoricalRecords = async (req, res) => {
     let connection;
     try {
+        await ensureSchemaMigrated();
         connection = await db.getConnection();
         await connection.beginTransaction();
 
-        // 1. Sync historical Sales
-        const [sales] = await connection.query(`
-            SELECT s.ID, s.Date, s.TotalPrice, s.FsNumber, s.PaymentMethodId, c.name as customerName
-            FROM sales s
-            LEFT JOIN customers c ON s.CustomerId = c.id
-            WHERE s.PaymentMethodId IS NOT NULL AND s.TotalPrice > 0
-        `);
+        // Preload existing (TransactionType, ReferenceId) keys into a Set to eliminate N+1 queries
+        const [existingRows] = await connection.query('SELECT TransactionType, ReferenceId FROM bank_ledger WHERE ReferenceId IS NOT NULL');
+        const existingSet = new Set(existingRows.map(r => `${r.TransactionType}::${String(r.ReferenceId)}`));
+        const affectedAccounts = new Set();
 
         let salesSynced = 0;
-        for (const s of sales) {
-            const [[exists]] = await connection.query(
-                'SELECT id FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Sale" LIMIT 1',
-                [s.ID]
-            );
-            if (!exists) {
-                const amt = parseFloat(s.TotalPrice);
-                await connection.query(`
-                    INSERT INTO bank_ledger 
-                    (PaymentMethodId, TransactionType, ReferenceId, Description, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, CounterpartyName, Category, TransactionDate)
-                    VALUES (?, "Sale", ?, ?, ?, 0, ?, "Debit", 0, ?, "Sales Revenue", ?)
-                `, [
-                    s.PaymentMethodId,
-                    s.ID,
-                    s.FsNumber ? `Sale ${s.ID} (FS: ${s.FsNumber})` : `Sale ${s.ID}`,
-                    amt.toFixed(2),
-                    amt.toFixed(2),
-                    s.customerName || 'Walk-in Customer',
-                    combineDateWithCurrentTime(s.Date)
-                ]);
-                salesSynced++;
-            }
-        }
-
-        // 2. Sync historical Purchases
-        const [purchases] = await connection.query(`
-            SELECT p.ID, p.Date, p.TotalPrice, p.FsNumber, p.PaymentMethodId, v.name as vendorName
-            FROM purchase p
-            LEFT JOIN vendors v ON p.VendorId = v.id
-            WHERE p.PaymentMethodId IS NOT NULL AND p.TotalPrice > 0
-        `);
-
+        let depositsSynced = 0;
         let purchasesSynced = 0;
-        for (const p of purchases) {
-            const [[exists]] = await connection.query(
-                'SELECT id FROM bank_ledger WHERE ReferenceId = ? AND TransactionType = "Purchase" LIMIT 1',
-                [p.ID]
-            );
-            if (!exists) {
-                const amt = parseFloat(p.TotalPrice);
-                await connection.query(`
-                    INSERT INTO bank_ledger 
-                    (PaymentMethodId, TransactionType, ReferenceId, Description, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, CounterpartyName, Category, TransactionDate)
-                    VALUES (?, "Purchase", ?, ?, 0, ?, ?, "Credit", 0, ?, "Inventory Purchase", ?)
-                `, [
-                    p.PaymentMethodId,
-                    p.ID,
-                    p.FsNumber ? `Purchase ${p.ID} (FS: ${p.FsNumber})` : `Purchase ${p.ID}`,
-                    amt.toFixed(2),
-                    amt.toFixed(2),
-                    p.vendorName || 'Supplier',
-                    combineDateWithCurrentTime(p.Date)
-                ]);
-                purchasesSynced++;
-            }
+
+        // 1. Paid cash/bank Sales (exclude credit_sales and wallet-only payment methods)
+        const [sales] = await connection.query(`
+            SELECT s.ID, s.Date, s.TotalPrice, s.FsNumber, s.PaymentMethodId, c.name AS customerName, pm.name AS pmName
+            FROM sales s
+            JOIN paymentmethod pm ON s.PaymentMethodId = pm.id
+            LEFT JOIN customers c ON s.CustomerId = c.id
+            LEFT JOIN credit_sales cs ON cs.SalesId = s.ID
+            WHERE s.PaymentMethodId IS NOT NULL
+              AND s.TotalPrice > 0
+              AND cs.id IS NULL
+              AND LOWER(pm.name) NOT LIKE '%wallet%'
+        `);
+        for (const s of sales) {
+            const key = `Sale::${s.ID}`;
+            if (existingSet.has(key)) continue;
+            const amt = parseFloat(s.TotalPrice);
+            await connection.query(`
+                INSERT INTO bank_ledger
+                (PaymentMethodId, TransactionType, ReferenceId, Description, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, CounterpartyName, Category, TransactionDate)
+                VALUES (?, 'Sale', ?, ?, ?, 0, ?, 'Debit', 0, ?, 'Sales Revenue', ?)
+            `, [
+                s.PaymentMethodId, s.ID,
+                s.FsNumber ? `Sale ${s.ID} (FS: ${s.FsNumber})` : `Sale ${s.ID}`,
+                amt.toFixed(2), amt.toFixed(2),
+                s.customerName || 'Walk-in Customer',
+                combineDateWithCurrentTime(s.Date)
+            ]);
+            existingSet.add(key);
+            affectedAccounts.add(Number(s.PaymentMethodId));
+            salesSynced++;
         }
 
-        // 3. Recalculate all bank ledger balances
-        const [accounts] = await connection.query('SELECT id FROM paymentmethod');
-        for (const acc of accounts) {
-            await recalculateBankLedger(connection, acc.id);
+        // 2. Actual Sale Deposits & Credit Payments
+        try {
+            const [sDeps] = await connection.query(`
+                SELECT sd.id, sd.DepositDate, sd.DepositAmount, sd.PaymentMethodIds, sd.ReferenceNo, c.name AS customerName
+                FROM sale_deposits sd
+                LEFT JOIN customers c ON sd.CustomerId = c.id
+                WHERE sd.DepositAmount > 0
+            `);
+            for (const d of sDeps) {
+                const pmId = extractFirstPmId(d.PaymentMethodIds);
+                const key = `Sale Deposit::${d.id}`;
+                if (!pmId || existingSet.has(key)) continue;
+                const amt = parseFloat(d.DepositAmount);
+                await connection.query(`
+                    INSERT INTO bank_ledger
+                    (PaymentMethodId, TransactionType, ReferenceId, Description, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, CounterpartyName, Category, TransactionDate)
+                    VALUES (?, 'Sale Deposit', ?, ?, ?, 0, ?, 'Debit', 0, ?, 'Customer Payment', ?)
+                `, [
+                    pmId, d.id,
+                    d.ReferenceNo ? `Sale Deposit ${d.id} (Ref: ${d.ReferenceNo})` : `Sale Deposit ${d.id}`,
+                    amt.toFixed(2), amt.toFixed(2),
+                    d.customerName || 'Customer',
+                    combineDateWithCurrentTime(d.DepositDate)
+                ]);
+                existingSet.add(key);
+                affectedAccounts.add(pmId);
+                depositsSynced++;
+            }
+        } catch (_) {}
+
+        try {
+            const [cPays] = await connection.query(`
+                SELECT cp.id, cp.PaymentDate, cp.AmountPaid, cp.PaymentMethodId, c.name AS customerName
+                FROM credit_payments cp
+                JOIN credit_sales cs ON cp.CreditSaleId = cs.id
+                LEFT JOIN customers c ON cs.CustomerId = c.id
+                WHERE cp.PaymentMethodId IS NOT NULL AND cp.AmountPaid > 0
+            `);
+            for (const p of cPays) {
+                const key = `Customer Payment::${p.id}`;
+                if (existingSet.has(key)) continue;
+                const amt = parseFloat(p.AmountPaid);
+                await connection.query(`
+                    INSERT INTO bank_ledger
+                    (PaymentMethodId, TransactionType, ReferenceId, Description, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, CounterpartyName, Category, TransactionDate)
+                    VALUES (?, 'Customer Payment', ?, ?, ?, 0, ?, 'Debit', 0, ?, 'Customer Payment', ?)
+                `, [
+                    p.PaymentMethodId, p.id, `Credit Payment ${p.id}`,
+                    amt.toFixed(2), amt.toFixed(2),
+                    p.customerName || 'Customer',
+                    combineDateWithCurrentTime(p.PaymentDate)
+                ]);
+                existingSet.add(key);
+                affectedAccounts.add(Number(p.PaymentMethodId));
+                depositsSynced++;
+            }
+        } catch (_) {}
+
+        // 3. Paid cash/bank Purchases (exclude credit_purchases and wallet-only payments)
+        const [purchases] = await connection.query(`
+            SELECT p.ID, p.Date, p.TotalPrice, p.FsNumber, p.PaymentMethodId, v.name AS vendorName, pm.name AS pmName
+            FROM purchase p
+            JOIN paymentmethod pm ON p.PaymentMethodId = pm.id
+            LEFT JOIN vendors v ON p.VendorId = v.id
+            LEFT JOIN credit_purchases cp ON cp.PurchaseId = p.ID
+            WHERE p.PaymentMethodId IS NOT NULL
+              AND p.TotalPrice > 0
+              AND cp.id IS NULL
+              AND LOWER(pm.name) NOT LIKE '%wallet%'
+        `);
+        for (const p of purchases) {
+            const key = `Purchase::${p.ID}`;
+            if (existingSet.has(key)) continue;
+            const amt = parseFloat(p.TotalPrice);
+            await connection.query(`
+                INSERT INTO bank_ledger
+                (PaymentMethodId, TransactionType, ReferenceId, Description, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, CounterpartyName, Category, TransactionDate)
+                VALUES (?, 'Purchase', ?, ?, 0, ?, ?, 'Credit', 0, ?, 'Inventory Purchase', ?)
+            `, [
+                p.PaymentMethodId, p.ID,
+                p.FsNumber ? `Purchase ${p.ID} (FS: ${p.FsNumber})` : `Purchase ${p.ID}`,
+                amt.toFixed(2), amt.toFixed(2),
+                p.vendorName || 'Supplier',
+                combineDateWithCurrentTime(p.Date)
+            ]);
+            existingSet.add(key);
+            affectedAccounts.add(Number(p.PaymentMethodId));
+            purchasesSynced++;
+        }
+
+        // 4. Actual Purchase Deposits (AP payments)
+        try {
+            const [pDeps] = await connection.query(`
+                SELECT pd.id, pd.DepositDate, pd.DepositAmount, pd.PaymentMethodIds, pd.ReferenceNo, v.name AS vendorName
+                FROM purchase_deposits pd
+                LEFT JOIN vendors v ON pd.VendorId = v.id
+                WHERE pd.DepositAmount > 0
+            `);
+            for (const d of pDeps) {
+                const pmId = extractFirstPmId(d.PaymentMethodIds);
+                const key = `Purchase Deposit::${d.id}`;
+                if (!pmId || existingSet.has(key)) continue;
+                const amt = parseFloat(d.DepositAmount);
+                await connection.query(`
+                    INSERT INTO bank_ledger
+                    (PaymentMethodId, TransactionType, ReferenceId, Description, DebitAmount, CreditAmount, Amount, Flow, RunningBalance, CounterpartyName, Category, TransactionDate)
+                    VALUES (?, 'Purchase Deposit', ?, ?, 0, ?, ?, 'Credit', 0, ?, 'Vendor Payment', ?)
+                `, [
+                    pmId, d.id,
+                    d.ReferenceNo ? `Purchase Deposit ${d.id} (Ref: ${d.ReferenceNo})` : `Purchase Deposit ${d.id}`,
+                    amt.toFixed(2), amt.toFixed(2),
+                    d.vendorName || 'Supplier',
+                    combineDateWithCurrentTime(d.DepositDate)
+                ]);
+                existingSet.add(key);
+                affectedAccounts.add(pmId);
+                depositsSynced++;
+            }
+        } catch (_) {}
+
+        // Recalculate all accounts cleanly
+        const [allAccs] = await connection.query('SELECT id FROM paymentmethod ORDER BY id ASC');
+        for (const acc of allAccs) {
+            await recalculateBankLedger(connection, acc.id, { enforceNonNegative: false });
         }
 
         await connection.commit();
         res.json({
-            message: `Successfully synchronized historical records: ${salesSynced} sales and ${purchasesSynced} purchases into bank ledger.`,
+            message: `Synced ${salesSynced} paid sales, ${purchasesSynced} paid purchases, and ${depositsSynced} cash deposits; all ledgers recalculated.`,
             salesSynced,
-            purchasesSynced
+            purchasesSynced,
+            depositsSynced
         });
     } catch (err) {
         if (connection) await connection.rollback();
@@ -697,4 +1249,3 @@ exports.syncHistoricalRecords = async (req, res) => {
         if (connection) connection.release();
     }
 };
-

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { useNavigate, Link } from 'react-router-dom';
-import { Mail, Lock, EyeOff, Eye, Box, Building2 } from 'lucide-react';
+import { Mail, Lock, EyeOff, Eye, Box, Building2, Layers } from 'lucide-react';
 
 import API_URL from '../config';
 import { getHostSubdomain, getLogoUrl } from '../utils/domainUtils';
@@ -11,6 +11,7 @@ const Login = () => {
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [workspace, setWorkspace] = useState(() => getHostSubdomain() || localStorage.getItem('workspace') || '');
+    const [selectedApp, setSelectedApp] = useState('');
     const [showPassword, setShowPassword] = useState(false);
     const [error, setError] = useState('');
     const [sessionNotice, setSessionNotice] = useState('');
@@ -37,14 +38,19 @@ const Login = () => {
 
     const handleLogin = async (e) => {
         e.preventDefault();
+        setError('');
         try {
-            const res = await axios.post(`${API_URL}/auth/login`, { username, password, workspace });
+            const payload = { username, password, workspace };
+            if (selectedApp) payload.appType = selectedApp;
+            const res = await axios.post(`${API_URL}/auth/login`, payload);
+            const resolvedApp = res.data.app_type || tenantInfo?.app_type || 'inventory';
+            const resolvedEnabledApps = Array.isArray(res.data.enabled_apps) && res.data.enabled_apps.length > 0
+                ? res.data.enabled_apps
+                : [resolvedApp];
             localStorage.setItem('token', res.data.token);
             localStorage.setItem('user', JSON.stringify(res.data.user));
-            localStorage.setItem('app_type', res.data.app_type || tenantInfo?.app_type || 'inventory');
-            localStorage.setItem('enabled_apps', JSON.stringify(
-                Array.isArray(res.data.enabled_apps) ? res.data.enabled_apps : [res.data.app_type || tenantInfo?.app_type || 'inventory']
-            ));
+            localStorage.setItem('app_type', resolvedApp);
+            localStorage.setItem('enabled_apps', JSON.stringify(resolvedEnabledApps));
             if (res.data.workspace) {
                 localStorage.setItem('workspace', res.data.workspace);
                 document.cookie = `tenant_subdomain=${encodeURIComponent(res.data.workspace)}; path=/; max-age=604800`;
@@ -140,6 +146,31 @@ const Login = () => {
                             </button>
                         </div>
                     </div>
+
+                    {Array.isArray(tenantInfo?.enabled_apps) && tenantInfo.enabled_apps.length > 1 && (
+                        <div className="login-input-group">
+                            <label>Workspace App</label>
+                            <div className="login-input-wrapper">
+                                <Layers size={18} className="login-input-icon" />
+                                <select
+                                    value={selectedApp}
+                                    onChange={e => setSelectedApp(e.target.value)}
+                                    style={{
+                                        width: '100%', padding: '10px 12px 10px 38px',
+                                        border: 'none', background: 'transparent',
+                                        color: 'inherit', fontSize: '0.92rem', outline: 'none'
+                                    }}
+                                >
+                                    <option value="">Auto-detect my assigned app</option>
+                                    {tenantInfo.enabled_apps.map(appId => (
+                                        <option key={appId} value={appId}>
+                                            {getAppMeta(appId)?.shortName || appId}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        </div>
+                    )}
 
                     <button className="login-btn-primary" type="submit">Sign In</button>
                 </form>
